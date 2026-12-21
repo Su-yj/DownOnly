@@ -5,6 +5,7 @@ import (
 	"net/http"
 )
 
+// handlePlugins 返回当前已加载插件列表
 func (app *App) handlePlugins(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		http.Error(w, "", http.StatusMethodNotAllowed)
@@ -18,6 +19,7 @@ func (app *App) handlePlugins(w http.ResponseWriter, r *http.Request) {
 	json.NewEncoder(w).Encode(map[string]any{"plugins": app.plugins.List()})
 }
 
+// handlePluginsReload 立即重扫 data/plugins/，用于热加载或卸载后刷新面板
 func (app *App) handlePluginsReload(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "", http.StatusMethodNotAllowed)
@@ -36,6 +38,7 @@ func (app *App) handlePluginsReload(w http.ResponseWriter, r *http.Request) {
 	json.NewEncoder(w).Encode(map[string]any{"ok": true, "plugins": list})
 }
 
+// handlePluginConfig 读取或更新指定插件配置。GET 返回脱敏后的密钥字段。
 func (app *App) handlePluginConfig(w http.ResponseWriter, r *http.Request) {
 	name := r.URL.Query().Get("name")
 	w.Header().Set("Content-Type", "application/json")

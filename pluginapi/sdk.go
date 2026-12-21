@@ -1,3 +1,5 @@
+// Package pluginapi 提供 DownOnly 插件协议的 Go SDK。
+// 插件通过 stdin/stdout 按行收发 JSON，日志必须写到 stderr。
 package pluginapi
 
 import (
@@ -59,6 +61,7 @@ func ServeIO(p Plugin, in io.Reader, out io.Writer) error {
 	return sc.Err()
 }
 
+// dispatch 把一行请求分发给插件方法，并把结果或错误封装为响应
 func dispatch(p Plugin, req Request) Response {
 	resp := Response{ID: req.ID}
 	var params CallParams

@@ -2,6 +2,7 @@
 
 package main
 
+// setLowPriority 非 Linux 平台不做处理
 func setLowPriority() {
-	// Windows: no-op, low priority not critical for background download
+	// Windows 等平台不调整优先级
 }

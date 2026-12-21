@@ -366,15 +366,6 @@ install_binary_from_tarball() {
     fi
     printf '%s\n' "$ver" > "$VERSION_FILE" 2>/dev/null || true
     mkdir -p "${APP_DIR}/data/plugins" 2>/dev/null || true
-    local plugin
-    for plugin in "${work}/extract"/modelscope "${work}/extract"/modelscope_linux_*; do
-        [ -f "$plugin" ] || continue
-        if cp -f "$plugin" "${APP_DIR}/data/plugins/modelscope"; then
-            chmod 0755 "${APP_DIR}/data/plugins/modelscope" 2>/dev/null || true
-            log_ok "已安装 ModelScope 插件"
-        fi
-        break
-    done
     # 清理旧版残留的错名文件
     rm -f "${APP_DIR}"/downonly_linux_*.tar.gz "${APP_DIR}"/downonly_linux_* 2>/dev/null || true
     log_ok "已安装 ${dest}（包内文件: $(basename "$src")）"

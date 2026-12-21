@@ -16,14 +16,17 @@ type ConfigStore struct {
 	mu  sync.Mutex
 }
 
+// NewConfigStore 创建插件配置存储
 func NewConfigStore(dir string) *ConfigStore {
 	return &ConfigStore{dir: dir}
 }
 
+// path 返回插件配置文件路径
 func (s *ConfigStore) path(name string) string {
 	return filepath.Join(s.dir, sanitizePluginName(name)+".json")
 }
 
+// sanitizePluginName 去掉路径分隔符，防止配置文件名穿越目录
 func sanitizePluginName(name string) string {
 	name = strings.TrimSpace(name)
 	name = strings.ReplaceAll(name, "..", "")
@@ -32,6 +35,7 @@ func sanitizePluginName(name string) string {
 	return name
 }
 
+// Load 读取插件配置。文件不存在时返回空 map。
 func (s *ConfigStore) Load(name string) (map[string]any, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -56,6 +60,7 @@ func (s *ConfigStore) loadLocked(name string) (map[string]any, error) {
 	return cfg, nil
 }
 
+// Save 写入插件配置。前端回传的脱敏占位符会保留磁盘上的原密钥。
 func (s *ConfigStore) Save(name string, cfg map[string]any) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -84,6 +89,7 @@ func (s *ConfigStore) PublicView(name string) (map[string]any, error) {
 	return redactSecrets(cfg), nil
 }
 
+// isSecretKey 按字段名判断是否为密钥，供脱敏与合并使用
 func isSecretKey(k string) bool {
 	k = strings.ToLower(k)
 	return strings.Contains(k, "token") || strings.Contains(k, "secret") ||
@@ -91,6 +97,7 @@ func isSecretKey(k string) bool {
 		strings.HasSuffix(k, "key") || strings.Contains(k, "auth")
 }
 
+// redactSecrets 把非空密钥替换为占位符，避免随 API 回传明文
 func redactSecrets(cfg map[string]any) map[string]any {
 	out := make(map[string]any, len(cfg))
 	for k, v := range cfg {
@@ -105,6 +112,7 @@ func redactSecrets(cfg map[string]any) map[string]any {
 	return out
 }
 
+// mergeSecrets 若前端提交空值或脱敏占位符，则保留原密钥
 func mergeSecrets(old, incoming map[string]any) map[string]any {
 	if incoming == nil {
 		incoming = map[string]any{}

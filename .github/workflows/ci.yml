@@ -23,6 +23,3 @@ jobs:
 
       - name: Test
         run: go test -race ./...
-
-      - name: Build ModelScope plugin
-        run: go build -o /tmp/modelscope ./plugins/modelscope

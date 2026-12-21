@@ -79,6 +79,7 @@ curl -fsSL https://raw.githubusercontent.com/EchoPing07/DownOnly/main/install.sh
 **安装完成后：**
 - 访问地址：`http://你的设备IP:8080`
 - 管理命令：直接输入 `downonly` 呼出可视化管理菜单
+- 资源适配插件需另行编译，并把可执行文件放入安装目录的 `data/plugins/`
 
 **管理菜单选项：**
 - `1` - 启动服务
@@ -129,13 +130,13 @@ cd DownOnly
 # 整理依赖
 go mod tidy
 
-# 编译主程序和 plugins/ 下的插件（含 ModelScope）
+# 编译主程序；若 plugins/ 下有插件源码，build 脚本会一并编译
 # Linux/macOS: ./build.sh    Windows: .\build.ps1
 mkdir -p data/plugins
 go build -ldflags="-s -w" -o downonly
-go build -ldflags="-s -w" -o data/plugins/modelscope ./plugins/modelscope
-# Windows 插件文件名需带 .exe：go build -o data/plugins/modelscope.exe ./plugins/modelscope
 ```
+
+插件开发与最小示例见 [docs/plugins.md](docs/plugins.md) 和 [examples/demo](examples/demo)。编译示例后把可执行文件放入 `data/plugins/`（Windows 为 `demo.exe`）即可加载。
 
 #### 3. 配置系统服务
 
@@ -184,7 +185,7 @@ https://hub.docker.com/r/echoping/downonly
 
 > **时区说明**：镜像已内置 `Asia/Shanghai`（中国标准时间）时区，**中国用户无需额外配置**。其他时区用户请添加 `-v /etc/localtime:/etc/localtime:ro` 参数以同步宿主机时区。
 
-**Dockerfile 构建说明**：项目采用多阶段构建，`index.html` 和 `icons/` 目录在编译时通过 Go 的 `embed` 机制嵌入二进制文件，运行时无需额外挂载。仅需挂载 `data/` 目录持久化数据。镜像内置插件位于 `/app/bundled-plugins`；容器启动时若挂载目录里还没有同名插件，会自动同步到 `/app/data/plugins`。
+**Dockerfile 构建说明**：项目采用多阶段构建，`index.html` 和 `icons/` 目录在编译时通过 Go 的 `embed` 机制嵌入二进制文件，运行时无需额外挂载。仅需挂载 `data/` 目录持久化数据。官方镜像不预装资源适配插件；把插件可执行文件放到宿主机挂载的 `data/plugins/` 即可。若自行把插件打进镜像，可放入 `/app/bundled-plugins`，容器启动时在挂载目录没有同名文件时会同步到 `/app/data/plugins`。
 
 #### Docker Run 运行：
 
@@ -239,8 +240,8 @@ DownOnly/
 ├── main_test.go            # 单元测试
 ├── pluginapi/              # 插件协议与 Go SDK
 ├── pluginhost/             # 插件进程管理（热加载/卸载）
-├── plugins/                # 插件源码目录（构建时自动编译）
-│   └── modelscope/         # ModelScope 模型/数据集下载插件
+├── plugins/                # 可选的本地插件源码目录（构建时自动编译）
+├── examples/demo/          # 最小可运行插件示例
 ├── docs/plugins.md         # 插件开发文档
 ├── priority_linux.go       # Linux 低优先级设置
 ├── priority_other.go       # 非 Linux 平台
@@ -272,12 +273,11 @@ https://releases.ubuntu.com/...
 https://speed.cloudflare.com/__down?bytes=1000000000
 ```
 
-已加载 ModelScope 插件时，可直接填写模型或数据集页面链接，例如：
+加载示例插件后，可填写页面地址让插件展开为多个下载文件，例如：
 ```
-https://modelscope.cn/models/deepseek-ai/DeepSeek-V4.1-Flash-1214
-https://modelscope.cn/datasets/DAGroup-PKU/HumanNet
+https://plugin.example/pack
 ```
-主程序会列出仓库内文件，并在每次请求前重新准备下载地址（含 CDN 签名跳转）。私有仓库请在插件面板填写 token。插件开发见 [docs/plugins.md](docs/plugins.md)。
+插件开发见 [docs/plugins.md](docs/plugins.md)，最小示例见 [examples/demo](examples/demo)。
 
 支持动态地址占位符（仅在 `path` / `query` 中展开，每次请求与探测自动重新生成，原始模板保留用于状态跟踪、冷却与日志聚合）：
 - `{timestamp}`：当前毫秒级 Unix 时间戳

@@ -10,7 +10,7 @@ import (
 func TestSeedPluginsCopiesMissingOnly(t *testing.T) {
 	src := t.TempDir()
 	dst := t.TempDir()
-	name := "modelscope"
+	name := "demo"
 	if runtime.GOOS == "windows" {
 		name += ".exe"
 	}

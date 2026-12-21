@@ -1,3 +1,5 @@
+// DownOnly 通过真实下行下载平衡宽带上下行比例。
+// 本包实现配置/统计持久化、下载调度、SSRF 防护、WebUI 与插件宿主。
 package main
 
 import (
@@ -93,6 +95,7 @@ var (
 	privateCIDRs   = []*net.IPNet{cidr10, cidr172, cidr192, cidr127, cidr169, cidrV6Loopback, cidrV6Private, cidrV6Link}
 )
 
+// mustParseCIDR 解析预置 CIDR；启动期常量出错直接 panic，避免带着错误规则运行
 func mustParseCIDR(s string) *net.IPNet {
 	_, n, err := net.ParseCIDR(s)
 	if err != nil {
@@ -1373,6 +1376,8 @@ func (app *App) doDownload(rawURL string) (uint64, error) {
 	return app.doDownloadSpec(downloadSpec{URL: rawURL, ExpandPlaceholders: true})
 }
 
+// doDownloadSpec 按 downloadSpec 发起实际 HTTP 下载。
+// 直链会展开占位符；插件签发的地址保持原样，以免破坏签名查询串。
 func (app *App) doDownloadSpec(spec downloadSpec) (uint64, error) {
 	// 不设 Client.Timeout：它覆盖含读 body 的端到端总时长，大文件 × 低限速（如 3GB @ 2Mbps）
 	// 会被整体误杀并把源标 failed。改由 Transport 阶段超时 + 读空闲看门狗 + 外部 cancel 协同控制。
@@ -2202,6 +2207,8 @@ func main() {
 	log.Fatal(srv.ListenAndServe())
 }
 
+// seedBundledPlugins 把镜像或本地 bundled-plugins 同步到 data/plugins。
+// 目标已有同名文件时不覆盖，便于用户自行替换插件。
 func seedBundledPlugins() {
 	dst := filepath.Join(dataDir, "plugins")
 	for _, src := range []string{"/app/bundled-plugins", "bundled-plugins"} {

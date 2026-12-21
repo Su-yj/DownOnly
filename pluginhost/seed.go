@@ -47,6 +47,7 @@ func SeedPlugins(srcDir, dstDir string) error {
 	return nil
 }
 
+// copyPluginFile 先写临时文件再替换，并补上可执行权限
 func copyPluginFile(src, dst string) error {
 	in, err := os.Open(src)
 	if err != nil {

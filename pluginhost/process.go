@@ -1,3 +1,5 @@
+// 插件子进程：启动后先读 hello，之后按行收发 JSON 请求。日志只从 stderr 转发。
+
 package pluginhost
 
 import (
@@ -17,11 +19,12 @@ import (
 )
 
 const (
-	helloTimeout = 5 * time.Second
+	helloTimeout = 5 * time.Second // 启动后等待 hello 的上限
 	callTimeout  = 60 * time.Second
-	listTimeout  = 5 * time.Minute
+	listTimeout  = 5 * time.Minute // 仓库列表可能很大，单独放宽
 )
 
+// pluginProc 一个正在运行的插件进程。path 是投放路径，staged 是实际执行副本。
 type pluginProc struct {
 	path    string
 	staged  string
@@ -39,6 +42,7 @@ type pluginProc struct {
 	logf   func(string)
 }
 
+// startPlugin 拉起插件进程并完成 hello 握手。协议版本不匹配则立即杀掉。
 func startPlugin(path string, modTime time.Time, size int64, logf func(string)) (*pluginProc, error) {
 	cmd := exec.Command(path)
 	cmd.Env = os.Environ()
@@ -84,6 +88,7 @@ func startPlugin(path string, modTime time.Time, size int64, logf func(string)) 
 	return p, nil
 }
 
+// label 日志用名称：hello 成功前退回文件名
 func (p *pluginProc) label() string {
 	if p.hello.Name != "" {
 		return p.hello.Name
@@ -91,6 +96,7 @@ func (p *pluginProc) label() string {
 	return filepath.Base(p.path)
 }
 
+// drainStderr 把插件 stderr 逐行转到宿主日志，避免管道堵死
 func (p *pluginProc) drainStderr(r io.Reader) {
 	sc := bufio.NewScanner(r)
 	sc.Buffer(make([]byte, 0, 64*1024), 1024*1024)
@@ -101,11 +107,13 @@ func (p *pluginProc) drainStderr(r io.Reader) {
 	}
 }
 
+// waitExit 等待进程退出并标记死亡，供 Scan 发现崩溃后重启
 func (p *pluginProc) waitExit() {
 	_ = p.cmd.Wait()
 	p.dead.Store(true)
 }
 
+// readHello 读取插件启动后的第一行握手，超时则失败
 func (p *pluginProc) readHello() (pluginapi.Hello, error) {
 	type result struct {
 		h   pluginapi.Hello
@@ -137,10 +145,12 @@ func (p *pluginProc) readHello() (pluginapi.Hello, error) {
 	}
 }
 
+// alive 进程仍在运行且未被主动杀掉
 func (p *pluginProc) alive() bool {
 	return p != nil && !p.dead.Load()
 }
 
+// kill 结束插件进程，并延迟删除 .run 中的执行副本
 func (p *pluginProc) kill() {
 	p.dead.Store(true)
 	if p.stdin != nil {
@@ -157,6 +167,7 @@ func (p *pluginProc) kill() {
 	}
 }
 
+// call 串行发送一行请求并读取一行响应。超时或 IO 失败会把进程标为死亡。
 func (p *pluginProc) call(method string, params pluginapi.CallParams, dest any) error {
 	if !p.alive() {
 		return fmt.Errorf("plugin %s not running", p.label())
@@ -219,6 +230,7 @@ func (p *pluginProc) call(method string, params pluginapi.CallParams, dest any) 
 	}
 }
 
+// timeoutFor 按方法选择调用超时
 func timeoutFor(method string) time.Duration {
 	if method == pluginapi.MethodList {
 		return listTimeout
@@ -226,6 +238,7 @@ func timeoutFor(method string) time.Duration {
 	return callTimeout
 }
 
+// Match 询问插件是否处理该地址
 func (p *pluginProc) Match(url string) (bool, error) {
 	var r pluginapi.MatchResult
 	if err := p.call(pluginapi.MethodMatch, pluginapi.CallParams{URL: url}, &r); err != nil {
@@ -234,18 +247,21 @@ func (p *pluginProc) Match(url string) (bool, error) {
 	return r.Matched, nil
 }
 
+// List 让插件列出稳定文件 id，不在这一步签发短时下载地址
 func (p *pluginProc) List(url string, cfg map[string]any) (pluginapi.ListResult, error) {
 	var r pluginapi.ListResult
 	err := p.call(pluginapi.MethodList, pluginapi.CallParams{URL: url, Config: cfg}, &r)
 	return r, err
 }
 
+// Prepare 在每次下载前向插件申请即时 URL 与请求头
 func (p *pluginProc) Prepare(url, itemID string, cfg map[string]any) (pluginapi.PrepareResult, error) {
 	var r pluginapi.PrepareResult
 	err := p.call(pluginapi.MethodPrepare, pluginapi.CallParams{URL: url, ItemID: itemID, Config: cfg}, &r)
 	return r, err
 }
 
+// Probe 调用可选探测。implemented=false 表示插件未实现，宿主应自行 Range 探测。
 func (p *pluginProc) Probe(url, itemID string, cfg map[string]any) (ok bool, implemented bool, err error) {
 	var r pluginapi.ProbeResult
 	err = p.call(pluginapi.MethodProbe, pluginapi.CallParams{URL: url, ItemID: itemID, Config: cfg}, &r)

@@ -15,7 +15,6 @@ data/
 
 # 本地发布打包产物
 downonly_linux_*
-modelscope_linux_*
 *.tar.gz
 *.deb
 checksums_*.txt

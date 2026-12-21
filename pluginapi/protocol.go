@@ -1,3 +1,5 @@
+// 宿主与插件约定的 JSON 行协议类型。
+
 package pluginapi
 
 import "encoding/json"
@@ -6,10 +8,10 @@ import "encoding/json"
 const ProtocolVersion = 1
 
 const (
-	MethodMatch   = "match"
-	MethodList    = "list"
-	MethodPrepare = "prepare"
-	MethodProbe   = "probe"
+	MethodMatch   = "match"   // 判断是否处理该地址
+	MethodList    = "list"    // 列出稳定文件 id
+	MethodPrepare = "prepare" // 每次下载前签发即时 URL
+	MethodProbe   = "probe"   // 可选：插件自行探测可达性
 )
 
 // Hello 插件启动后首先向 stdout 写出的握手消息

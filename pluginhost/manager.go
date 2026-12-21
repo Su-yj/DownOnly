@@ -1,3 +1,4 @@
+// Package pluginhost 负责发现、启动、热替换插件进程，并按行 JSON 协议转发调用。
 package pluginhost
 
 import (
@@ -47,6 +48,7 @@ type Manager struct {
 	started bool
 }
 
+// New 创建插件管理器。Dir 为投放目录，ConfigDir 存放各插件配置。
 func New(opts Options) *Manager {
 	interval := opts.ScanInterval
 	if interval <= 0 {
@@ -93,6 +95,7 @@ func (m *Manager) Start() error {
 	return nil
 }
 
+// loop 按扫描间隔轮询投放目录，实现热加载与卸载
 func (m *Manager) loop() {
 	t := time.NewTicker(m.interval)
 	defer t.Stop()
@@ -129,6 +132,7 @@ func (m *Manager) Stop() {
 	}
 }
 
+// fileSnap 待加载插件的路径与文件信息，用于发现替换
 type fileSnap struct {
 	path string
 	info os.FileInfo
@@ -221,6 +225,7 @@ func (m *Manager) Scan() {
 	}
 }
 
+// runDir 返回插件实际执行副本目录。Windows 会锁住正在运行的 exe，不能直接跑投放文件。
 func (m *Manager) runDir() string {
 	return filepath.Join(m.dir, ".run")
 }
@@ -241,6 +246,7 @@ func (m *Manager) stageBinary(src string, info os.FileInfo) (string, error) {
 	return dst, nil
 }
 
+// load 复制并启动插件。hello.Name 冲突时拒绝后加载者，避免同名覆盖。
 func (m *Manager) load(path string, info os.FileInfo) error {
 	staged, err := m.stageBinary(path, info)
 	if err != nil {
@@ -271,6 +277,7 @@ func (m *Manager) load(path string, info os.FileInfo) error {
 	return nil
 }
 
+// isPluginFile 判断目录项是否为可加载插件。Windows 只认 .exe，其他系统要求可执行位。
 func isPluginFile(path string, info os.FileInfo) bool {
 	if info.IsDir() {
 		return false
@@ -293,6 +300,7 @@ func isPluginFile(path string, info os.FileInfo) bool {
 	return info.Mode()&0o111 != 0
 }
 
+// enabledOf 读取插件配置中的 enabled；缺省视为启用
 func (m *Manager) enabledOf(name string) bool {
 	cfg, err := m.store.Load(name)
 	if err != nil {
@@ -328,6 +336,7 @@ func (m *Manager) List() []Info {
 	return out
 }
 
+// hintMatch 用 hello.match 做快速过滤：主机名、URL 前缀或子串。空 hints 视为全部放行。
 func hintMatch(hints []string, rawURL string) bool {
 	if len(hints) == 0 {
 		return true
@@ -379,12 +388,14 @@ func (m *Manager) Resolve(rawURL string) string {
 	return ""
 }
 
+// proc 按插件名取进程句柄
 func (m *Manager) proc(name string) *pluginProc {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return m.plugins[name]
 }
 
+// configOf 读取插件配置；失败时返回空 map，避免一次配置错误打断下载
 func (m *Manager) configOf(name string) map[string]any {
 	cfg, err := m.store.Load(name)
 	if err != nil {
@@ -431,6 +442,7 @@ func (m *Manager) PublicConfig(name string) (map[string]any, error) {
 	return m.store.PublicView(name)
 }
 
+// Has 判断指定名称的插件是否已加载
 func (m *Manager) Has(name string) bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()

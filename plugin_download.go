@@ -1,3 +1,6 @@
+// 插件下载适配：把用户填写的页面地址交给插件展开为文件列表，
+// 每次 GET 前重新 prepare，并对插件返回的地址做 SSRF 校验。
+
 package main
 
 import (
@@ -14,9 +17,9 @@ import (
 )
 
 const (
-	defaultListTTL          = 10 * time.Minute
-	pluginPrepareSkew       = 5 * time.Second
-	maxConsecutiveFileFails = 3
+	defaultListTTL          = 10 * time.Minute // 插件未给 ttl_sec 时的列表缓存时长
+	pluginPrepareSkew       = 5 * time.Second  // 距 expires_at 不足该时长则提前重新 prepare
+	maxConsecutiveFileFails = 3                // 同源连续文件失败达此次数，才把错误交回选源逻辑
 )
 
 // downloadSpec 一次实际 HTTP 下载请求。直链展开占位符；插件地址保持原样以免破坏签名。
@@ -26,6 +29,7 @@ type downloadSpec struct {
 	ExpandPlaceholders bool
 }
 
+// httpStatusError 非 200 的 HTTP 状态，供 401/403 时触发重新 prepare
 type httpStatusError struct {
 	Code int
 }
@@ -34,18 +38,21 @@ func (e *httpStatusError) Error() string {
 	return fmt.Sprintf("HTTP %d", e.Code)
 }
 
+// listCacheEntry 插件文件列表缓存。list 只返回稳定 id，短时下载地址不进缓存。
 type listCacheEntry struct {
 	plugin string
 	items  []pluginapi.Item
 	expire time.Time
 }
 
+// pluginSourceState 记录某个用户源当前下到第几个文件，以及连续失败次数
 type pluginSourceState struct {
 	plugin     string
 	index      int
 	failStreak int
 }
 
+// pluginLogPump 把插件宿主日志串行写入应用日志，避免插件回调直接抢 app.mu
 func (app *App) pluginLogPump() {
 	for msg := range app.pluginLogCh {
 		app.mu.Lock()
@@ -54,6 +61,7 @@ func (app *App) pluginLogPump() {
 	}
 }
 
+// urlAllowed 校验下载地址。测试可注入 allowPrivateURL 放行本地回环。
 func (app *App) urlAllowed(rawURL string) (ok, transient bool) {
 	if app.allowPrivateURL {
 		return true, false
@@ -61,6 +69,7 @@ func (app *App) urlAllowed(rawURL string) (ok, transient bool) {
 	return isAllowedURL(rawURL)
 }
 
+// originIsLocal 判断原始请求是否指向本机/内网。本地测试源允许跟随到同类地址。
 func originIsLocal(u *url.URL) bool {
 	if u == nil {
 		return false
@@ -73,6 +82,7 @@ func originIsLocal(u *url.URL) bool {
 	return ip != nil && isPrivateIP(ip)
 }
 
+// checkRedirectSSRF 限制重定向次数，并禁止公网源被重定向到内网（SSRF / DNS Rebinding）。
 func checkRedirectSSRF(req *http.Request, via []*http.Request) error {
 	if len(via) >= 10 {
 		return errors.New("stopped after 10 redirects")
@@ -93,6 +103,7 @@ func checkRedirectSSRF(req *http.Request, via []*http.Request) error {
 	return nil
 }
 
+// pluginNameFor 返回能处理该地址的插件名；无命中则按普通直链下载
 func (app *App) pluginNameFor(rawURL string) string {
 	if app.plugins == nil {
 		return ""
@@ -100,6 +111,7 @@ func (app *App) pluginNameFor(rawURL string) string {
 	return app.plugins.Resolve(rawURL)
 }
 
+// listPluginItems 获取插件文件列表，命中未过期缓存则直接返回副本
 func (app *App) listPluginItems(plugin, rawURL string) ([]pluginapi.Item, error) {
 	now := time.Now()
 	app.mu.Lock()
@@ -132,6 +144,7 @@ func (app *App) listPluginItems(plugin, rawURL string) ([]pluginapi.Item, error)
 	return res.Items, nil
 }
 
+// pluginState 返回指定源的下载游标；插件切换后重置。调用方须持有 app.mu。
 func (app *App) pluginState(rawURL, plugin string) *pluginSourceState {
 	if app.pluginSources == nil {
 		app.pluginSources = make(map[string]*pluginSourceState)
@@ -144,6 +157,7 @@ func (app *App) pluginState(rawURL, plugin string) *pluginSourceState {
 	return st
 }
 
+// prepareExpired 判断签发结果是否已过期或即将过期。expiresAt<=0 表示未知，视为未过期。
 func prepareExpired(expiresAt int64) bool {
 	if expiresAt <= 0 {
 		return false
@@ -151,6 +165,7 @@ func prepareExpired(expiresAt int64) bool {
 	return time.Now().Add(pluginPrepareSkew).Unix() >= expiresAt
 }
 
+// preparePluginItem 向插件申请该文件的即时下载地址；若已临近过期则再 prepare 一次
 func (app *App) preparePluginItem(plugin, rawURL, itemID string) (pluginapi.PrepareResult, error) {
 	prep, err := app.plugins.Prepare(plugin, rawURL, itemID)
 	if err != nil {
@@ -162,6 +177,7 @@ func (app *App) preparePluginItem(plugin, rawURL, itemID string) (pluginapi.Prep
 	return prep, err
 }
 
+// specFromPrepare 把插件签发结果转为下载请求。插件 URL 不展开占位符，以免破坏签名。
 func specFromPrepare(prep pluginapi.PrepareResult) downloadSpec {
 	return downloadSpec{URL: prep.URL, Headers: prep.Headers, ExpandPlaceholders: false}
 }
@@ -191,6 +207,7 @@ func (app *App) probePreparedURL(spec downloadSpec) bool {
 	return resp.StatusCode >= 200 && resp.StatusCode < 400
 }
 
+// testPluginURL 探测插件源：优先走插件 probe，否则对第一个文件 prepare 后再 Range 探测
 func (app *App) testPluginURL(rawURL, plugin string) bool {
 	items, err := app.listPluginItems(plugin, rawURL)
 	if err != nil || len(items) == 0 {
@@ -274,6 +291,7 @@ func (app *App) downloadPluginSource(rawURL, plugin string) (uint64, error) {
 	return total, nil
 }
 
+// itemLabel 日志里优先显示文件名，没有名称时退回稳定 id
 func itemLabel(item pluginapi.Item) string {
 	if item.Name != "" {
 		return item.Name
@@ -281,6 +299,7 @@ func itemLabel(item pluginapi.Item) string {
 	return item.ID
 }
 
+// downloadPluginItem 下载单个插件文件。返回 401/403 时再 prepare 一次并重试。
 func (app *App) downloadPluginItem(plugin, rawURL, itemID string) (uint64, error) {
 	prep, err := app.preparePluginItem(plugin, rawURL, itemID)
 	if err != nil {
@@ -313,6 +332,7 @@ func (app *App) downloadPluginItem(plugin, rawURL, itemID string) (uint64, error
 	return n, err
 }
 
+// applyDownloadHeaders 设置随机 UA 与禁缓存，再叠加插件给出的认证头
 func applyDownloadHeaders(req *http.Request, headers map[string]string) {
 	req.Header.Set("User-Agent", userAgents[rand.Intn(len(userAgents))])
 	req.Header.Set("Cache-Control", "no-cache")
