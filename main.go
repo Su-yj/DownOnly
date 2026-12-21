@@ -1,4 +1,4 @@
-﻿package main
+package main
 
 import (
 	"bufio"
@@ -28,6 +28,8 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
+
+	"downonly/pluginhost"
 )
 
 //go:embed index.html
@@ -93,17 +95,20 @@ var (
 
 func mustParseCIDR(s string) *net.IPNet {
 	_, n, err := net.ParseCIDR(s)
-	if err != nil { panic("invalid CIDR: " + s) }
+	if err != nil {
+		panic("invalid CIDR: " + s)
+	}
 	return n
 }
 
 // --- 数据结构 ---
 
 // URLEntry 单个下载源条目，Status 随运行时与测试结果流转
-//   normal  正常，一等候选
-//   slow    运行中判定为低速，永久绕过（不参与慢切换候选），仅可被失败覆盖或手动恢复
-//   failed  不可用，选源时跳过
-//   unknown 新增/导入未测，等同 normal 参与选源
+//
+//	normal  正常，一等候选
+//	slow    运行中判定为低速，永久绕过（不参与慢切换候选），仅可被失败覆盖或手动恢复
+//	failed  不可用，选源时跳过
+//	unknown 新增/导入未测，等同 normal 参与选源
 type URLEntry struct {
 	URL      string `json:"url"`
 	Status   string `json:"status"`
@@ -112,31 +117,35 @@ type URLEntry struct {
 
 // Config 应用配置，持久化至 config.json
 type Config struct {
-	SpeedLimitMbps       int        `json:"speed_limit_mbps"`
-	MinSpeedMbps         int        `json:"min_speed_mbps"`          // 最低速率，0=关闭慢速切换
-	SlowSwitchThreshold  int        `json:"slow_switch_threshold"`   // 低速秒数占比阈值 10-90，默认 60
-	SlowSwitchMaxAttempts int       `json:"slow_switch_max_attempts"` // 慢切换最大尝试次数，默认 3
-	DailyQuotaMinGB      int        `json:"daily_quota_min_gb"`
-	DailyQuotaMaxGB      int        `json:"daily_quota_max_gb"`
-	ScheduleStart        string     `json:"schedule_start"`
-	ScheduleEnd          string     `json:"schedule_end"`
-	SleepMinMinutes      int        `json:"sleep_min_minutes"`
-	SleepMaxMinutes      int        `json:"sleep_max_minutes"`
-	SleepDisabled        bool       `json:"sleep_disabled"`
-	URLs                 []URLEntry `json:"urls"`
-	AllowPublicAccess    bool       `json:"allow_public_access"`
+	SpeedLimitMbps        int        `json:"speed_limit_mbps"`
+	MinSpeedMbps          int        `json:"min_speed_mbps"`           // 最低速率，0=关闭慢速切换
+	SlowSwitchThreshold   int        `json:"slow_switch_threshold"`    // 低速秒数占比阈值 10-90，默认 60
+	SlowSwitchMaxAttempts int        `json:"slow_switch_max_attempts"` // 慢切换最大尝试次数，默认 3
+	DailyQuotaMinGB       int        `json:"daily_quota_min_gb"`
+	DailyQuotaMaxGB       int        `json:"daily_quota_max_gb"`
+	ScheduleStart         string     `json:"schedule_start"`
+	ScheduleEnd           string     `json:"schedule_end"`
+	SleepMinMinutes       int        `json:"sleep_min_minutes"`
+	SleepMaxMinutes       int        `json:"sleep_max_minutes"`
+	SleepDisabled         bool       `json:"sleep_disabled"`
+	URLs                  []URLEntry `json:"urls"`
+	AllowPublicAccess     bool       `json:"allow_public_access"`
 }
 
 // UnmarshalJSON 兼容旧版 block_public_access 字段与旧版 urls([]string) 格式
 func (c *Config) UnmarshalJSON(data []byte) error {
 	type Alias Config
 	aux := &struct {
-		BlockPublicAccess *bool     `json:"block_public_access"`
+		BlockPublicAccess *bool             `json:"block_public_access"`
 		URLs              []json.RawMessage `json:"urls"`
 		*Alias
 	}{Alias: (*Alias)(c)}
-	if err := json.Unmarshal(data, aux); err != nil { return err }
-	if aux.BlockPublicAccess != nil && !*aux.BlockPublicAccess { c.AllowPublicAccess = true }
+	if err := json.Unmarshal(data, aux); err != nil {
+		return err
+	}
+	if aux.BlockPublicAccess != nil && !*aux.BlockPublicAccess {
+		c.AllowPublicAccess = true
+	}
 	// urls 可能是旧版 []string 或新版 []URLEntry，逐个探测
 	if aux.URLs != nil {
 		entries := make([]URLEntry, 0, len(aux.URLs))
@@ -147,7 +156,9 @@ func (c *Config) UnmarshalJSON(data []byte) error {
 				continue
 			}
 			var e URLEntry
-			if json.Unmarshal(raw, &e) == nil { entries = append(entries, e) }
+			if json.Unmarshal(raw, &e) == nil {
+				entries = append(entries, e)
+			}
 		}
 		c.URLs = entries
 	}
@@ -191,11 +202,11 @@ type App struct {
 	currentSpeedLimit atomic.Int64
 
 	// 慢速切换相关（mu 保护，除 shouldSwitch 为 atomic 供 doDownload 高频检测）
-	currentURL            string
-	currentURLStart       time.Time
-	shouldSwitch          atomic.Bool // 判定器置位 → doDownload 中断切源
-	sessionSlowTriggered  bool        // 本次下载期间是否触发过慢判定
-	noCandidateNotified   bool        // 无候选日志去重
+	currentURL           string
+	currentURLStart      time.Time
+	shouldSwitch         atomic.Bool // 判定器置位 → doDownload 中断切源
+	sessionSlowTriggered bool        // 本次下载期间是否触发过慢判定
+	noCandidateNotified  bool        // 无候选日志去重
 
 	// 进行中下载的取消控制与瞬态异常跟踪（mu 保护）
 	downloadCancel   context.CancelCauseFunc // 中断当前 doDownload（停止/调度/限额/慢切换）
@@ -222,6 +233,12 @@ type App struct {
 
 	lastDNSSkipLog time.Time // "暂时无法解析域名"日志限频（mu 保护）
 	lastLogFileErr time.Time // 日志文件错误限频（mu 保护）
+
+	plugins         *pluginhost.Manager
+	listCache       map[string]listCacheEntry
+	pluginSources   map[string]*pluginSourceState
+	allowPrivateURL bool // 仅测试注入，生产环境保持 false
+	pluginLogCh     chan string
 }
 
 // --- 持久化：配置 ---
@@ -234,7 +251,7 @@ func defaultConfig() Config {
 		ScheduleStart: "00:00", ScheduleEnd: "23:59",
 		SleepMinMinutes: 10, SleepMaxMinutes: 20,
 		AllowPublicAccess: false,
-		URLs: []URLEntry{{URL: "http://updates-http.cdn-apple.com/2019WinterFCS/fullrestores/041-39257/32129B6C-292C-11E9-9E72-4511412B0A59/iPhone_4.7_12.1.4_16D57_Restore.ipsw", Status: statusUnknown}},
+		URLs:              []URLEntry{{URL: "http://updates-http.cdn-apple.com/2019WinterFCS/fullrestores/041-39257/32129B6C-292C-11E9-9E72-4511412B0A59/iPhone_4.7_12.1.4_16D57_Restore.ipsw", Status: statusUnknown}},
 	}
 }
 
@@ -269,34 +286,66 @@ func (app *App) loadConfig() {
 
 // fixConfig 修正非法配置值并同步速率限制到原子变量
 func (app *App) fixConfig() {
-	if app.config.SpeedLimitMbps <= 0 { app.config.SpeedLimitMbps = 5 }
-	if app.config.MinSpeedMbps < 0 { app.config.MinSpeedMbps = 0 }
-	if app.config.MinSpeedMbps > app.config.SpeedLimitMbps { app.config.MinSpeedMbps = app.config.SpeedLimitMbps }
-	if app.config.SlowSwitchThreshold < 10 { app.config.SlowSwitchThreshold = 60 }
-	if app.config.SlowSwitchThreshold > 90 { app.config.SlowSwitchThreshold = 90 }
-	if app.config.SlowSwitchMaxAttempts <= 0 { app.config.SlowSwitchMaxAttempts = 3 }
-	if app.config.DailyQuotaMinGB <= 0 { app.config.DailyQuotaMinGB = 150 }
-	if app.config.DailyQuotaMaxGB <= 0 { app.config.DailyQuotaMaxGB = 200 }
-	if app.config.DailyQuotaMaxGB < app.config.DailyQuotaMinGB { app.config.DailyQuotaMaxGB = app.config.DailyQuotaMinGB }
+	if app.config.SpeedLimitMbps <= 0 {
+		app.config.SpeedLimitMbps = 5
+	}
+	if app.config.MinSpeedMbps < 0 {
+		app.config.MinSpeedMbps = 0
+	}
+	if app.config.MinSpeedMbps > app.config.SpeedLimitMbps {
+		app.config.MinSpeedMbps = app.config.SpeedLimitMbps
+	}
+	if app.config.SlowSwitchThreshold < 10 {
+		app.config.SlowSwitchThreshold = 60
+	}
+	if app.config.SlowSwitchThreshold > 90 {
+		app.config.SlowSwitchThreshold = 90
+	}
+	if app.config.SlowSwitchMaxAttempts <= 0 {
+		app.config.SlowSwitchMaxAttempts = 3
+	}
+	if app.config.DailyQuotaMinGB <= 0 {
+		app.config.DailyQuotaMinGB = 150
+	}
+	if app.config.DailyQuotaMaxGB <= 0 {
+		app.config.DailyQuotaMaxGB = 200
+	}
+	if app.config.DailyQuotaMaxGB < app.config.DailyQuotaMinGB {
+		app.config.DailyQuotaMaxGB = app.config.DailyQuotaMinGB
+	}
 	// sleep 区间允许 0（连续下载），仅修正负值；validateConfig 已保证 min<=max
-	if app.config.SleepMinMinutes < 0 { app.config.SleepMinMinutes = 10 }
-	if app.config.SleepMaxMinutes < 0 { app.config.SleepMaxMinutes = 20 }
-	if app.config.SleepMaxMinutes < app.config.SleepMinMinutes { app.config.SleepMaxMinutes = app.config.SleepMinMinutes }
+	if app.config.SleepMinMinutes < 0 {
+		app.config.SleepMinMinutes = 10
+	}
+	if app.config.SleepMaxMinutes < 0 {
+		app.config.SleepMaxMinutes = 20
+	}
+	if app.config.SleepMaxMinutes < app.config.SleepMinMinutes {
+		app.config.SleepMaxMinutes = app.config.SleepMinMinutes
+	}
 	// 时间字段兜底：被污染/手改的 config.json 可能带空串或非法时间，
 	// 修复到合法值保证 GET /api/config 返回的配置能通过 POST 自身校验（回环自洽），
 	// 否则前端整体回传配置（如添加地址）会被 400 拒绝
-	if !validateTimeStr(app.config.ScheduleStart) { app.config.ScheduleStart = "00:00" }
-	if !validateTimeStr(app.config.ScheduleEnd) { app.config.ScheduleEnd = "23:59" }
+	if !validateTimeStr(app.config.ScheduleStart) {
+		app.config.ScheduleStart = "00:00"
+	}
+	if !validateTimeStr(app.config.ScheduleEnd) {
+		app.config.ScheduleEnd = "23:59"
+	}
 	if app.config.ScheduleStart == app.config.ScheduleEnd {
 		app.config.ScheduleStart, app.config.ScheduleEnd = "00:00", "23:59"
 	}
 	for i := range app.config.URLs {
-		if app.config.URLs[i].URL == "" { continue }
+		if app.config.URLs[i].URL == "" {
+			continue
+		}
 		s := app.config.URLs[i].Status
 		if s != statusNormal && s != statusSlow && s != statusFailed && s != statusUnknown {
 			app.config.URLs[i].Status = statusUnknown
 		}
-		if app.config.URLs[i].Attempts < 0 { app.config.URLs[i].Attempts = 0 }
+		if app.config.URLs[i].Attempts < 0 {
+			app.config.URLs[i].Attempts = 0
+		}
 	}
 	app.currentSpeedLimit.Store(int64(app.config.SpeedLimitMbps))
 }
@@ -304,11 +353,17 @@ func (app *App) fixConfig() {
 // validateTimeStr 校验 HH:MM 格式时间字符串
 func validateTimeStr(s string) bool {
 	parts := strings.Split(s, ":")
-	if len(parts) != 2 { return false }
+	if len(parts) != 2 {
+		return false
+	}
 	h, err := strconv.Atoi(parts[0])
-	if err != nil || h < 0 || h > 23 { return false }
+	if err != nil || h < 0 || h > 23 {
+		return false
+	}
 	m, err := strconv.Atoi(parts[1])
-	if err != nil || m < 0 || m > 59 { return false }
+	if err != nil || m < 0 || m > 59 {
+		return false
+	}
 	return true
 }
 
@@ -355,12 +410,27 @@ func validateConfig(cfg Config) error {
 // writeFileAtomic 先写同目录临时文件再替换，避免断电/磁盘满导致目标文件截断损坏
 func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
 	tmp, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+".tmp-*")
-	if err != nil { return err }
+	if err != nil {
+		return err
+	}
 	name := tmp.Name()
-	if _, err := tmp.Write(data); err != nil { tmp.Close(); os.Remove(name); return err }
-	if err := tmp.Close(); err != nil { os.Remove(name); return err }
-	if err := os.Chmod(name, perm); err != nil { os.Remove(name); return err }
-	if err := os.Rename(name, path); err != nil { os.Remove(name); return err }
+	if _, err := tmp.Write(data); err != nil {
+		tmp.Close()
+		os.Remove(name)
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		os.Remove(name)
+		return err
+	}
+	if err := os.Chmod(name, perm); err != nil {
+		os.Remove(name)
+		return err
+	}
+	if err := os.Rename(name, path); err != nil {
+		os.Remove(name)
+		return err
+	}
 	return nil
 }
 
@@ -368,10 +438,16 @@ func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
 // 消除下载热循环中"状态未变也重写"的无效写盘（issue #13 主因之一）
 func (app *App) saveConfig() {
 	data, err := json.MarshalIndent(app.config, "", "  ")
-	if err != nil { log.Printf("配置序列化失败: %v", err); return }
-	if bytes.Equal(data, app.configSaved) { return }
+	if err != nil {
+		log.Printf("配置序列化失败: %v", err)
+		return
+	}
+	if bytes.Equal(data, app.configSaved) {
+		return
+	}
 	if err := writeFileAtomic(filepath.Join(dataDir, "config.json"), data, 0600); err != nil {
-		log.Printf("配置文件写入失败: %v", err); return
+		log.Printf("配置文件写入失败: %v", err)
+		return
 	}
 	app.configSaved = append(app.configSaved[:0], data...)
 }
@@ -386,7 +462,9 @@ func (app *App) loadStats() {
 			log.Printf("统计数据解析失败: %v", err)
 			backupCorruptFile(filepath.Join(dataDir, "stats.json"))
 		} else {
-			if app.stats.Daily == nil { app.stats.Daily = make(map[string]uint64) }
+			if app.stats.Daily == nil {
+				app.stats.Daily = make(map[string]uint64)
+			}
 			app.statsSaved = append(app.statsSaved[:0], data...) // 快照对齐磁盘内容
 			return
 		}
@@ -397,10 +475,16 @@ func (app *App) loadStats() {
 // saveStats 持久化流量统计到 stats.json；内容与上次落盘一致时直接跳过
 func (app *App) saveStats() {
 	data, err := json.MarshalIndent(app.stats, "", "  ")
-	if err != nil { log.Printf("统计序列化失败: %v", err); return }
-	if bytes.Equal(data, app.statsSaved) { return }
+	if err != nil {
+		log.Printf("统计序列化失败: %v", err)
+		return
+	}
+	if bytes.Equal(data, app.statsSaved) {
+		return
+	}
 	if err := writeFileAtomic(filepath.Join(dataDir, "stats.json"), data, 0600); err != nil {
-		log.Printf("统计文件写入失败: %v", err); return
+		log.Printf("统计文件写入失败: %v", err)
+		return
 	}
 	app.statsSaved = append(app.statsSaved[:0], data...)
 }
@@ -443,17 +527,25 @@ func loadLogsFromFile(date string) []LogEntry {
 				entries = append(entries, e)
 			}
 		}
-		if len(entries) > logCap { return entries[len(entries)-logCap:] }
+		if len(entries) > logCap {
+			return entries[len(entries)-logCap:]
+		}
 		return entries
 	}
 	data, err := os.ReadFile(legacyLogFilePath(date))
-	if err != nil { return nil }
-	var result struct{ Entries []LogEntry `json:"entries"` }
+	if err != nil {
+		return nil
+	}
+	var result struct {
+		Entries []LogEntry `json:"entries"`
+	}
 	if err := json.Unmarshal(data, &result); err != nil {
 		log.Printf("日志文件 %s 解析失败: %v", date, err)
 		return nil
 	}
-	if len(result.Entries) > logCap { return result.Entries[len(result.Entries)-logCap:] }
+	if len(result.Entries) > logCap {
+		return result.Entries[len(result.Entries)-logCap:]
+	}
 	return result.Entries
 }
 
@@ -461,13 +553,17 @@ func loadLogsFromFile(date string) []LogEntry {
 // 定期刷盘，崩溃最多丢缓冲内几条）。超出上限时淘汰最早的记录；
 // 事件日志会先冲掉聚合中的下载进度，保持时序。
 func (app *App) addLog(msg string) {
-	if app.progress.count > 0 { app.flushProgress() }
+	if app.progress.count > 0 {
+		app.flushProgress()
+	}
 	e := LogEntry{Time: time.Now().Format("15:04:05"), Msg: msg}
 	app.todayLogs = append(app.todayLogs, e)
 	if len(app.todayLogs) > logCap {
 		app.todayLogs = app.todayLogs[len(app.todayLogs)-logCap:]
 	}
-	if app.logEnc == nil { app.openLogFile() }
+	if app.logEnc == nil {
+		app.openLogFile()
+	}
 	if app.logEnc != nil {
 		if err := app.logEnc.Encode(e); err != nil {
 			// 写入失败（如磁盘满，bufio 错误为粘性）：丢弃句柄，下次 addLog 重开重试，
@@ -500,7 +596,9 @@ func (app *App) logFileErr(prefix string, err error) {
 
 // flushLogs 把缓冲中的日志条目刷入文件；失败则丢弃句柄，下次 addLog 重开重试
 func (app *App) flushLogs() {
-	if app.logBuf == nil { return }
+	if app.logBuf == nil {
+		return
+	}
 	if err := app.logBuf.Flush(); err != nil {
 		app.logFileErr("日志刷盘失败", err)
 		app.dropLogFile()
@@ -509,13 +607,17 @@ func (app *App) flushLogs() {
 
 // dropLogFile 丢弃当前日志文件句柄（写入失败时使用），下次 addLog 重新打开
 func (app *App) dropLogFile() {
-	if app.logFile != nil { app.logFile.Close() }
+	if app.logFile != nil {
+		app.logFile.Close()
+	}
 	app.logFile, app.logBuf, app.logEnc = nil, nil, nil
 }
 
 // closeLogFile 冲缓冲并关闭当前日志文件（日期切换/退出时调用，下次 addLog 重新打开）
 func (app *App) closeLogFile() {
-	if app.logFile == nil { return }
+	if app.logFile == nil {
+		return
+	}
 	app.flushLogs()
 	app.dropLogFile()
 }
@@ -524,17 +626,28 @@ func (app *App) closeLogFile() {
 // 历史日期的旧文件保留只读，由 loadLogsFromFile 兼容读取、cleanOldLogs 统一清理。
 func (app *App) migrateLegacyTodayLog() {
 	data, err := os.ReadFile(legacyLogFilePath(app.todayLogsDate))
-	if err != nil { return }
-	var result struct{ Entries []LogEntry `json:"entries"` }
-	if json.Unmarshal(data, &result) != nil || len(result.Entries) == 0 { return }
+	if err != nil {
+		return
+	}
+	var result struct {
+		Entries []LogEntry `json:"entries"`
+	}
+	if json.Unmarshal(data, &result) != nil || len(result.Entries) == 0 {
+		return
+	}
 	if cur, err := os.ReadFile(logFilePath(app.todayLogsDate)); err == nil && len(cur) > 0 {
 		return // 新格式已有内容，避免重复导入
 	}
 	app.openLogFile()
-	if app.logEnc == nil { return }
+	if app.logEnc == nil {
+		return
+	}
 	ok := true
 	for _, e := range result.Entries {
-		if app.logEnc.Encode(e) != nil { ok = false; break }
+		if app.logEnc.Encode(e) != nil {
+			ok = false
+			break
+		}
 	}
 	app.closeLogFile()
 	if ok {
@@ -548,7 +661,9 @@ func (app *App) migrateLegacyTodayLog() {
 
 // logDownloadStart 记录下载开始：同源连续轮次不重复记录（进度由 addProgress 聚合）
 func (app *App) logDownloadStart(u string) {
-	if app.progress.url == u && app.progress.count > 0 { return }
+	if app.progress.url == u && app.progress.count > 0 {
+		return
+	}
 	app.flushProgress()
 	app.progress.url = u
 	app.addLog("开始下载: " + u)
@@ -563,14 +678,18 @@ func (app *App) addProgress(u string, n uint64) {
 	}
 	app.progress.count++
 	app.progress.bytes += n
-	if time.Since(app.progress.lastFlush) >= progressWindow { app.flushProgress() }
+	if time.Since(app.progress.lastFlush) >= progressWindow {
+		app.flushProgress()
+	}
 }
 
 // flushProgress 立即输出当前聚合窗口的下载完成情况
 func (app *App) flushProgress() {
 	p := &app.progress
 	p.lastFlush = time.Now()
-	if p.count == 0 { return }
+	if p.count == 0 {
+		return
+	}
 	count, total := p.count, p.bytes
 	p.count, p.bytes = 0, 0
 	if count == 1 {
@@ -587,11 +706,15 @@ func (app *App) getLogDates() []string {
 	files, err := os.ReadDir(logsDir)
 	if err == nil {
 		for _, f := range files {
-			if date, ok := logDateOf(f.Name()); ok { dateSet[date] = true }
+			if date, ok := logDateOf(f.Name()); ok {
+				dateSet[date] = true
+			}
 		}
 	}
 	dates := make([]string, 0, len(dateSet))
-	for d := range dateSet { dates = append(dates, d) }
+	for d := range dateSet {
+		dates = append(dates, d)
+	}
 	sort.Sort(sort.Reverse(sort.StringSlice(dates)))
 	return dates
 }
@@ -616,7 +739,9 @@ func (app *App) cleanOldLogs() {
 func (app *App) rollTodayQuota() {
 	min := app.config.DailyQuotaMinGB
 	max := app.config.DailyQuotaMaxGB
-	if max <= min { app.stats.TodayQuotaGB = min } else {
+	if max <= min {
+		app.stats.TodayQuotaGB = min
+	} else {
 		app.stats.TodayQuotaGB = rand.Intn(max-min+1) + min
 	}
 	app.addLog(fmt.Sprintf("今日流量限额已生成: %d GB", app.stats.TodayQuotaGB))
@@ -627,7 +752,9 @@ func (app *App) rollTodayQuota() {
 // checkDateChange 日期变更时重置计数器、归档昨日数据、清理过期日志和统计
 func (app *App) checkDateChange() {
 	today := time.Now().Format("2006-01-02")
-	if app.stats.TodayDate == today { return }
+	if app.stats.TodayDate == today {
+		return
+	}
 	app.closeLogFile() // 昨日条目已逐条追加，冲缓冲关闭，下次 addLog 打开新日期文件
 	if app.stats.TodayDate != "" && app.stats.TodayBytes > 0 {
 		app.stats.Daily[app.stats.TodayDate] = app.stats.TodayBytes
@@ -641,7 +768,9 @@ func (app *App) checkDateChange() {
 	app.cleanOldLogs()
 	thisYear := time.Now().Format("2006")
 	for k := range app.stats.Daily {
-		if !strings.HasPrefix(k, thisYear) { delete(app.stats.Daily, k) }
+		if !strings.HasPrefix(k, thisYear) {
+			delete(app.stats.Daily, k)
+		}
 	}
 	// 日期变更：全量重置所有源的慢切换计数器与连续僵死计数
 	for i := range app.config.URLs {
@@ -654,7 +783,9 @@ func (app *App) checkDateChange() {
 // parseTimeStr 将 HH:MM 解析为自午夜起的分钟数
 func parseTimeStr(s string) int {
 	parts := strings.Split(s, ":")
-	if len(parts) != 2 { return 0 }
+	if len(parts) != 2 {
+		return 0
+	}
 	h, _ := strconv.Atoi(parts[0])
 	m, _ := strconv.Atoi(parts[1])
 	return h*60 + m
@@ -665,20 +796,26 @@ func (app *App) isInSchedule() bool {
 	nowMin := time.Now().Hour()*60 + time.Now().Minute()
 	start := parseTimeStr(app.config.ScheduleStart)
 	end := parseTimeStr(app.config.ScheduleEnd)
-	if start <= end { return nowMin >= start && nowMin <= end }
+	if start <= end {
+		return nowMin >= start && nowMin <= end
+	}
 	return nowMin >= start || nowMin <= end
 }
 
 // isQuotaReached 判断今日流量是否已达限额
 func (app *App) isQuotaReached() bool {
-	if app.stats.TodayQuotaGB <= 0 { return false }
+	if app.stats.TodayQuotaGB <= 0 {
+		return false
+	}
 	return app.stats.TodayBytes >= uint64(app.stats.TodayQuotaGB)*1_000_000_000
 }
 
 // sleepWithCheck 可中断的休眠，每秒检测 isRunning 状态
 func (app *App) sleepWithCheck(seconds int) {
 	for i := 0; i < seconds; i++ {
-		if !app.isRunning.Load() { return }
+		if !app.isRunning.Load() {
+			return
+		}
 		time.Sleep(time.Second)
 	}
 }
@@ -729,14 +866,16 @@ var downloadTransport = &http.Transport{
 }
 
 // downloadClient 下载专用客户端，不设整体 Timeout（原因见 doDownload）
-var downloadClient = &http.Client{Transport: downloadTransport}
+var downloadClient = &http.Client{Transport: downloadTransport, CheckRedirect: checkRedirectSSRF}
 
 // downloadBuf 下载读缓冲：doDownload 仅由 downloadWorker 串行调用，复用避免每次 256KB 分配
 var downloadBuf = make([]byte, 256*1024)
 
 // stallTimeout 返回生效的读空闲超时时长
 func (app *App) stallTimeout() time.Duration {
-	if app.readStallTimeout > 0 { return app.readStallTimeout }
+	if app.readStallTimeout > 0 {
+		return app.readStallTimeout
+	}
 	return defaultReadStallTimeout
 }
 
@@ -751,7 +890,9 @@ func (app *App) cancelDownloadLocked(cause error) {
 // 缺失或非法时回退默认值，结果钳制在 [minRetryAfter, maxRetryAfter]。
 func parseRetryAfter(header string) time.Duration {
 	s := strings.TrimSpace(header)
-	if s == "" { return defaultRetryAfter }
+	if s == "" {
+		return defaultRetryAfter
+	}
 	var d time.Duration
 	if sec, err := strconv.Atoi(s); err == nil {
 		d = time.Duration(sec) * time.Second
@@ -760,16 +901,24 @@ func parseRetryAfter(header string) time.Duration {
 	} else {
 		return defaultRetryAfter
 	}
-	if d < minRetryAfter { return minRetryAfter }
-	if d > maxRetryAfter { return maxRetryAfter }
+	if d < minRetryAfter {
+		return minRetryAfter
+	}
+	if d > maxRetryAfter {
+		return maxRetryAfter
+	}
 	return d
 }
 
 // isURLCooling 判断指定 URL 是否处于 429 冷却期内（调用方须持有 app.mu）
 func (app *App) isURLCooling(rawURL string, now time.Time) bool {
-	if app.urlCooldown == nil { return false }
+	if app.urlCooldown == nil {
+		return false
+	}
 	until, ok := app.urlCooldown[rawURL]
-	if !ok { return false }
+	if !ok {
+		return false
+	}
 	if !now.Before(until) {
 		delete(app.urlCooldown, rawURL)
 		return false
@@ -784,11 +933,17 @@ func (app *App) nextCooldownWait() time.Duration {
 	var minWait time.Duration
 	for i := range app.config.URLs {
 		u := &app.config.URLs[i]
-		if u.URL == "" || u.Status == statusFailed { continue }
+		if u.URL == "" || u.Status == statusFailed {
+			continue
+		}
 		until, ok := app.urlCooldown[u.URL]
-		if !ok || !now.Before(until) { continue }
+		if !ok || !now.Before(until) {
+			continue
+		}
 		w := until.Sub(now)
-		if minWait == 0 || w < minWait { minWait = w }
+		if minWait == 0 || w < minWait {
+			minWait = w
+		}
 	}
 	return minWait
 }
@@ -801,7 +956,9 @@ func (app *App) pickNextURL(triggeredBySlow bool) *URLEntry {
 	var normal, slow []int
 	for i := range app.config.URLs {
 		u := &app.config.URLs[i]
-		if u.URL == "" || app.isURLCooling(u.URL, now) { continue }
+		if u.URL == "" || app.isURLCooling(u.URL, now) {
+			continue
+		}
 		switch u.Status {
 		case statusNormal, statusUnknown:
 			normal = append(normal, i)
@@ -811,9 +968,15 @@ func (app *App) pickNextURL(triggeredBySlow bool) *URLEntry {
 	}
 	rand.Shuffle(len(normal), func(i, j int) { normal[i], normal[j] = normal[j], normal[i] })
 	rand.Shuffle(len(slow), func(i, j int) { slow[i], slow[j] = slow[j], slow[i] })
-	if len(normal) > 0 { return &app.config.URLs[normal[0]] }
-	if triggeredBySlow { return nil } // 慢切换不兑底 slow
-	if len(slow) > 0 { return &app.config.URLs[slow[0]] }
+	if len(normal) > 0 {
+		return &app.config.URLs[normal[0]]
+	}
+	if triggeredBySlow {
+		return nil
+	} // 慢切换不兑底 slow
+	if len(slow) > 0 {
+		return &app.config.URLs[slow[0]]
+	}
 	return nil
 }
 
@@ -825,12 +988,16 @@ func (app *App) recordReadStallLocked(rawURL string, downloaded uint64, err erro
 		app.addLog(fmt.Sprintf("连接僵死已断开，本轮跳过: %v (已传输 %s)", err, formatBytes(downloaded)))
 		return
 	}
-	if app.zeroStallCounts == nil { app.zeroStallCounts = make(map[string]int) }
+	if app.zeroStallCounts == nil {
+		app.zeroStallCounts = make(map[string]int)
+	}
 	app.zeroStallCounts[rawURL]++
 	cnt := app.zeroStallCounts[rawURL]
 	if cnt >= maxZeroByteStalls {
 		app.addLog(fmt.Sprintf("连接连续 %d 次无数据僵死，标记源失败: %s", cnt, rawURL))
-		if curEntry := app.findURLEntry(rawURL); curEntry != nil { curEntry.Status = statusFailed }
+		if curEntry := app.findURLEntry(rawURL); curEntry != nil {
+			curEntry.Status = statusFailed
+		}
 		delete(app.zeroStallCounts, rawURL)
 		app.saveConfig()
 	} else {
@@ -841,7 +1008,9 @@ func (app *App) recordReadStallLocked(rawURL string, downloaded uint64, err erro
 // findURLEntry 返回指定 URL 的条目指针，找不到返回 nil
 func (app *App) findURLEntry(rawURL string) *URLEntry {
 	for i := range app.config.URLs {
-		if app.config.URLs[i].URL == rawURL { return &app.config.URLs[i] }
+		if app.config.URLs[i].URL == rawURL {
+			return &app.config.URLs[i]
+		}
 	}
 	return nil
 }
@@ -849,24 +1018,37 @@ func (app *App) findURLEntry(rawURL string) *URLEntry {
 // downloadWorker 主下载循环：检查调度/额度 → 选择地址 → 执行下载 → 休眠
 func (app *App) downloadWorker() {
 	for {
-		if !app.isRunning.Load() { time.Sleep(time.Second); continue }
+		if !app.isRunning.Load() {
+			time.Sleep(time.Second)
+			continue
+		}
 
 		app.mu.Lock()
 		if !app.isInSchedule() {
-			app.status = "out_of_schedule"; app.shouldStop.Store(true)
+			app.status = "out_of_schedule"
+			app.shouldStop.Store(true)
 			app.currentURL = ""
-			app.mu.Unlock(); app.sleepWithCheck(30); continue
+			app.mu.Unlock()
+			app.sleepWithCheck(30)
+			continue
 		}
 		if app.isQuotaReached() {
-			app.status = "quota_reached"; app.shouldStop.Store(true)
+			app.status = "quota_reached"
+			app.shouldStop.Store(true)
 			app.currentURL = ""
-			app.mu.Unlock(); app.sleepWithCheck(60); continue
+			app.mu.Unlock()
+			app.sleepWithCheck(60)
+			continue
 		}
 		if len(app.config.URLs) == 0 {
 			app.addLog("没有配置下载地址，服务已停止")
-			app.isRunning.Store(false); app.status = "stopped"; app.shouldStop.Store(true)
-			app.stats.Enabled = false; app.saveStats()
-			app.mu.Unlock(); continue
+			app.isRunning.Store(false)
+			app.status = "stopped"
+			app.shouldStop.Store(true)
+			app.stats.Enabled = false
+			app.saveStats()
+			app.mu.Unlock()
+			continue
 		}
 		// EOF 后新轮次选源：优先 {normal,unknown}，无则用 slow 兑底，failed 与冷却中不选
 		entry := app.pickNextURL(false)
@@ -881,24 +1063,33 @@ func (app *App) downloadWorker() {
 				continue
 			}
 			app.addLog("没有可用下载地址，服务已停止")
-			app.isRunning.Store(false); app.status = "stopped"; app.shouldStop.Store(true)
-			app.stats.Enabled = false; app.saveStats()
-			app.mu.Unlock(); continue
+			app.isRunning.Store(false)
+			app.status = "stopped"
+			app.shouldStop.Store(true)
+			app.stats.Enabled = false
+			app.saveStats()
+			app.mu.Unlock()
+			continue
 		}
-		sleepMin := app.config.SleepMinMinutes; sleepMax := app.config.SleepMaxMinutes
+		sleepMin := app.config.SleepMinMinutes
+		sleepMax := app.config.SleepMaxMinutes
 		sleepDisabled := app.config.SleepDisabled
 		urlCount := len(app.config.URLs)
 		app.mu.Unlock()
 
 		// 单源时重试一次，多源不重试（由选源轮换覆盖）
 		maxTries := 1
-		if urlCount == 1 { maxTries = 2 }
+		if urlCount == 1 {
+			maxTries = 2
+		}
 
 		var succeeded, slowSwitched, stopped, skipSleep bool
 		for try := 0; try < maxTries; try++ {
-			if !app.isRunning.Load() { break }
+			if !app.isRunning.Load() {
+				break
+			}
 			u := entry.URL
-			allowed, transient := isAllowedURL(u)
+			allowed, transient := app.urlAllowed(u)
 			if !allowed {
 				app.mu.Lock()
 				if transient {
@@ -910,7 +1101,9 @@ func (app *App) downloadWorker() {
 					}
 				} else {
 					app.addLog("URL 不安全，已跳过: " + u)
-					if e := app.findURLEntry(u); e != nil { e.Status = statusFailed }
+					if e := app.findURLEntry(u); e != nil {
+						e.Status = statusFailed
+					}
 					app.saveConfig()
 				}
 				app.mu.Unlock()
@@ -929,11 +1122,19 @@ func (app *App) downloadWorker() {
 			app.shouldSwitch.Store(false)
 			app.sessionSlowTriggered = false
 			app.noCandidateNotified = false
-			app.status = "running"; app.shouldStop.Store(false)
+			app.status = "running"
+			app.shouldStop.Store(false)
 			app.logDownloadStart(u)
 			app.mu.Unlock()
 
-			downloaded, err := app.doDownload(u)
+			pluginName := app.pluginNameFor(u)
+			var downloaded uint64
+			var err error
+			if pluginName != "" {
+				downloaded, err = app.downloadPluginSource(u, pluginName)
+			} else {
+				downloaded, err = app.doDownload(u)
+			}
 
 			app.mu.Lock()
 			curEntry := app.findURLEntry(u)
@@ -973,7 +1174,9 @@ func (app *App) downloadWorker() {
 				app.sleepWithCheck(5) // 短暂退避后重连/换源，避免长睡错过重拨恢复
 			case errors.As(err, &rlErr):
 				// HTTP 429 限流：记入内存冷却期，不标 failed，立刻切往其他健康源
-				if app.urlCooldown == nil { app.urlCooldown = make(map[string]time.Time) }
+				if app.urlCooldown == nil {
+					app.urlCooldown = make(map[string]time.Time)
+				}
 				app.urlCooldown[u] = time.Now().Add(rlErr.retryAfter)
 				app.addLog(fmt.Sprintf("触发限流 (HTTP 429)，冷却 %s 后重试: %s", formatDurationBrief(rlErr.retryAfter), u))
 				app.currentURL = ""
@@ -981,7 +1184,9 @@ func (app *App) downloadWorker() {
 				skipSleep = true
 			case err != nil:
 				app.addLog(fmt.Sprintf("下载异常: %v (已传输 %s)", err, formatBytes(downloaded)))
-				if curEntry != nil { curEntry.Status = statusFailed }
+				if curEntry != nil {
+					curEntry.Status = statusFailed
+				}
 				app.saveConfig()
 				app.mu.Unlock()
 			default: // EOF 成功
@@ -991,38 +1196,63 @@ func (app *App) downloadWorker() {
 					app.addLog(fmt.Sprintf("下载完成但低速未恢复: %s", formatBytes(downloaded)))
 				} else {
 					app.addProgress(u, downloaded) // 聚合输出，避免高频小文件刷屏
-					if curEntry != nil { curEntry.Status = statusNormal; curEntry.Attempts = 0 }
+					if curEntry != nil {
+						curEntry.Status = statusNormal
+						curEntry.Attempts = 0
+					}
 					app.saveConfig()
 				}
 				app.mu.Unlock()
 				succeeded = true
 			}
-			if stopped || succeeded || skipSleep || errors.Is(err, errSlowSwitch) { break }
+			if stopped || succeeded || skipSleep || errors.Is(err, errSlowSwitch) {
+				break
+			}
 			// 非慢切换的失败：单源重试场景下再试一次
 			if try+1 < maxTries && app.isRunning.Load() {
-				app.mu.Lock(); app.addLog("下载失败，重试该地址"); app.mu.Unlock()
+				app.mu.Lock()
+				app.addLog("下载失败，重试该地址")
+				app.mu.Unlock()
 			}
 		}
 
-		if !app.isRunning.Load() || stopped || slowSwitched || skipSleep { continue }
+		if !app.isRunning.Load() || stopped || slowSwitched || skipSleep {
+			continue
+		}
 
 		// 休息逻辑（sleepSec==0 时不记日志，防止连续下载配置下刷屏）
 		if !succeeded && !sleepDisabled {
-			if sleepMax < sleepMin { sleepMax = sleepMin }
-			sleepMinSec := sleepMin * 60; sleepMaxSec := sleepMax * 60
+			if sleepMax < sleepMin {
+				sleepMax = sleepMin
+			}
+			sleepMinSec := sleepMin * 60
+			sleepMaxSec := sleepMax * 60
 			sleepSec := sleepMinSec
-			if sleepMaxSec > sleepMinSec { sleepSec = rand.Intn(sleepMaxSec-sleepMinSec) + sleepMinSec }
-			app.mu.Lock(); app.status = "sleeping"
-			if sleepSec > 0 { app.addLog(fmt.Sprintf("所有地址均失败，休息 %d 分 %d 秒", sleepSec/60, sleepSec%60)) }
+			if sleepMaxSec > sleepMinSec {
+				sleepSec = rand.Intn(sleepMaxSec-sleepMinSec) + sleepMinSec
+			}
+			app.mu.Lock()
+			app.status = "sleeping"
+			if sleepSec > 0 {
+				app.addLog(fmt.Sprintf("所有地址均失败，休息 %d 分 %d 秒", sleepSec/60, sleepSec%60))
+			}
 			app.mu.Unlock()
 			app.sleepWithCheck(sleepSec)
 		} else if succeeded && !sleepDisabled {
-			if sleepMax < sleepMin { sleepMax = sleepMin }
-			sleepMinSec := sleepMin * 60; sleepMaxSec := sleepMax * 60
+			if sleepMax < sleepMin {
+				sleepMax = sleepMin
+			}
+			sleepMinSec := sleepMin * 60
+			sleepMaxSec := sleepMax * 60
 			sleepSec := sleepMinSec
-			if sleepMaxSec > sleepMinSec { sleepSec = rand.Intn(sleepMaxSec-sleepMinSec) + sleepMinSec }
-			app.mu.Lock(); app.status = "sleeping"
-			if sleepSec > 0 { app.addLog(fmt.Sprintf("休息 %d 分 %d 秒", sleepSec/60, sleepSec%60)) }
+			if sleepMaxSec > sleepMinSec {
+				sleepSec = rand.Intn(sleepMaxSec-sleepMinSec) + sleepMinSec
+			}
+			app.mu.Lock()
+			app.status = "sleeping"
+			if sleepSec > 0 {
+				app.addLog(fmt.Sprintf("休息 %d 分 %d 秒", sleepSec/60, sleepSec%60))
+			}
 			app.mu.Unlock()
 			app.sleepWithCheck(sleepSec)
 		}
@@ -1045,7 +1275,9 @@ func classifyCancel(cause error, stallTimeout time.Duration) error {
 
 // sleepContext 可被 ctx 立即中断的休眠，睡满返回 true，被取消返回 false
 func sleepContext(ctx context.Context, d time.Duration) bool {
-	if d <= 0 { return true }
+	if d <= 0 {
+		return true
+	}
 	t := time.NewTimer(d)
 	defer t.Stop()
 	select {
@@ -1060,7 +1292,9 @@ func sleepContext(ctx context.Context, d time.Duration) bool {
 func newUUIDv4() string {
 	var b [16]byte
 	if _, err := crand.Read(b[:]); err != nil {
-		for i := range b { b[i] = byte(rand.Intn(256)) }
+		for i := range b {
+			b[i] = byte(rand.Intn(256))
+		}
 	}
 	b[6] = (b[6] & 0x0f) | 0x40
 	b[8] = (b[8] & 0x3f) | 0x80
@@ -1081,7 +1315,9 @@ func newUUIDv4() string {
 func newRandHex() string {
 	var b [8]byte
 	if _, err := crand.Read(b[:]); err != nil {
-		for i := range b { b[i] = byte(rand.Intn(256)) }
+		for i := range b {
+			b[i] = byte(rand.Intn(256))
+		}
 	}
 	var dst [16]byte
 	hex.Encode(dst[:], b[:])
@@ -1090,7 +1326,9 @@ func newRandHex() string {
 
 // expandURLPlaceholders 展开路径/查询串中的动态占位符
 func expandURLPlaceholders(s string) string {
-	if !strings.ContainsRune(s, '{') { return s }
+	if !strings.ContainsRune(s, '{') {
+		return s
+	}
 	if strings.Contains(s, "{timestamp}") {
 		s = strings.ReplaceAll(s, "{timestamp}", strconv.FormatInt(time.Now().UnixMilli(), 10))
 	}
@@ -1106,9 +1344,13 @@ func expandURLPlaceholders(s string) string {
 // resolveURL 在发起请求前展开 URL 中的动态占位符（仅作用于 path/query，
 // 保持 scheme/host 不变，避免占位符绕过 SSRF 校验）。无占位符或解析失败时原样返回。
 func resolveURL(rawURL string) string {
-	if !strings.ContainsRune(rawURL, '{') { return rawURL }
+	if !strings.ContainsRune(rawURL, '{') {
+		return rawURL
+	}
 	u, err := url.Parse(rawURL)
-	if err != nil { return rawURL }
+	if err != nil {
+		return rawURL
+	}
 	if u.RawPath != "" {
 		// 只展开 RawPath 一次再反解回 Path，避免两边随机值不同导致 EscapedPath 丢弃 RawPath
 		if expanded := expandURLPlaceholders(u.RawPath); expanded != u.RawPath {
@@ -1128,6 +1370,10 @@ func resolveURL(rawURL string) string {
 // 通过带 cause 的 context 统一响应用户停止/调度限额、慢速切源与读空闲超时，
 // 避免黑洞 TCP 连接永久阻塞在 resp.Body.Read。
 func (app *App) doDownload(rawURL string) (uint64, error) {
+	return app.doDownloadSpec(downloadSpec{URL: rawURL, ExpandPlaceholders: true})
+}
+
+func (app *App) doDownloadSpec(spec downloadSpec) (uint64, error) {
 	// 不设 Client.Timeout：它覆盖含读 body 的端到端总时长，大文件 × 低限速（如 3GB @ 2Mbps）
 	// 会被整体误杀并把源标 failed。改由 Transport 阶段超时 + 读空闲看门狗 + 外部 cancel 协同控制。
 	// 复用包级 downloadClient / downloadBuf，避免连接与缓冲随每次下载泄漏/重建。
@@ -1157,10 +1403,15 @@ func (app *App) doDownload(rawURL string) (uint64, error) {
 		cancel(nil)
 	}()
 
-	req, err := http.NewRequestWithContext(ctx, "GET", resolveURL(rawURL), nil)
-	if err != nil { return 0, err }
-	req.Header.Set("User-Agent", userAgents[rand.Intn(len(userAgents))])
-	req.Header.Set("Cache-Control", "no-cache")
+	target := spec.URL
+	if spec.ExpandPlaceholders {
+		target = resolveURL(target)
+	}
+	req, err := http.NewRequestWithContext(ctx, "GET", target, nil)
+	if err != nil {
+		return 0, err
+	}
+	applyDownloadHeaders(req, spec.Headers)
 
 	resp, err := downloadClient.Do(req)
 	if err != nil {
@@ -1175,7 +1426,7 @@ func (app *App) doDownload(rawURL string) (uint64, error) {
 		return 0, &rateLimitError{retryAfter: parseRetryAfter(resp.Header.Get("Retry-After"))}
 	}
 	if resp.StatusCode != http.StatusOK {
-		return 0, fmt.Errorf("HTTP %d", resp.StatusCode)
+		return 0, &httpStatusError{Code: resp.StatusCode}
 	}
 
 	// 读空闲看门狗：仅在等待 Read 返回期间计时，收到数据即停表（限速休眠不计入超时）；
@@ -1187,12 +1438,18 @@ func (app *App) doDownload(rawURL string) (uint64, error) {
 	defer stallTimer.Stop()
 
 	buf := downloadBuf
-	var total uint64; var chunkBytes int64; chunkStart := time.Now()
+	var total uint64
+	var chunkBytes int64
+	chunkStart := time.Now()
 	limitMbps := app.currentSpeedLimit.Load()
-	if limitMbps <= 0 { limitMbps = 1 }
+	if limitMbps <= 0 {
+		limitMbps = 1
+	}
 	bytesPerSec := limitMbps * 1_000_000 / 8
 	chunkTarget := bytesPerSec / 4
-	if chunkTarget < 64*1024 { chunkTarget = 64 * 1024 }
+	if chunkTarget < 64*1024 {
+		chunkTarget = 64 * 1024
+	}
 
 	armed := false
 	for {
@@ -1208,8 +1465,10 @@ func (app *App) doDownload(rawURL string) (uint64, error) {
 		if n > 0 {
 			stallTimer.Stop()
 			armed = false
-			total += uint64(n); chunkBytes += int64(n)
-			app.bytesAccumulator.Add(uint64(n)); app.bytesThisSecond.Add(uint64(n))
+			total += uint64(n)
+			chunkBytes += int64(n)
+			app.bytesAccumulator.Add(uint64(n))
+			app.bytesThisSecond.Add(uint64(n))
 			if chunkBytes >= chunkTarget {
 				elapsed := time.Since(chunkStart)
 				expected := time.Duration(float64(chunkBytes) / float64(bytesPerSec) * float64(time.Second))
@@ -1220,16 +1479,23 @@ func (app *App) doDownload(rawURL string) (uint64, error) {
 				}
 				// 在当前块节流完成后再读取最新限速，避免动态骤降限速时单次 sleep 过长
 				limitMbps = app.currentSpeedLimit.Load()
-				if limitMbps <= 0 { limitMbps = 1 }
+				if limitMbps <= 0 {
+					limitMbps = 1
+				}
 				bytesPerSec = limitMbps * 1_000_000 / 8
 				chunkTarget = bytesPerSec / 4
-				if chunkTarget < 64*1024 { chunkTarget = 64 * 1024 }
-				chunkBytes = 0; chunkStart = time.Now()
+				if chunkTarget < 64*1024 {
+					chunkTarget = 64 * 1024
+				}
+				chunkBytes = 0
+				chunkStart = time.Now()
 			}
 		}
 		if readErr != nil {
 			stallTimer.Stop()
-			if readErr == io.EOF { return total, nil }
+			if readErr == io.EOF {
+				return total, nil
+			}
 			if cause := context.Cause(ctx); cause != nil {
 				return total, classifyCancel(cause, stallTimeout)
 			}
@@ -1246,7 +1512,9 @@ func (app *App) speedTracker() {
 		delta := app.bytesAccumulator.Swap(0)
 		speedBytes := app.bytesThisSecond.Swap(0)
 		app.mu.Lock()
-		if delta > 0 { app.stats.TodayBytes += delta }
+		if delta > 0 {
+			app.stats.TodayBytes += delta
+		}
 		app.checkDateChange()
 		mbps := float64(speedBytes) * 8 / 1e6
 		if !app.isRunning.Load() || app.status != "running" {
@@ -1255,15 +1523,21 @@ func (app *App) speedTracker() {
 			mbps = -1
 		}
 		app.speedMbps = mbps
-		if app.speedMbps < 0 { app.speedMbps = 0 } // 实时速率对前端展示为 0
+		if app.speedMbps < 0 {
+			app.speedMbps = 0
+		} // 实时速率对前端展示为 0
 		app.speedHistory = append(app.speedHistory, mbps)
-		if len(app.speedHistory) > 60 { app.speedHistory = app.speedHistory[len(app.speedHistory)-60:] }
+		if len(app.speedHistory) > 60 {
+			app.speedHistory = app.speedHistory[len(app.speedHistory)-60:]
+		}
 		if app.isRunning.Load() {
 			if !app.isInSchedule() {
-				app.shouldStop.Store(true); app.status = "out_of_schedule"
+				app.shouldStop.Store(true)
+				app.status = "out_of_schedule"
 				app.cancelDownloadLocked(errUserStop)
 			} else if app.isQuotaReached() {
-				app.shouldStop.Store(true); app.status = "quota_reached"
+				app.shouldStop.Store(true)
+				app.status = "quota_reached"
 				app.cancelDownloadLocked(errUserStop)
 			} else {
 				app.shouldStop.Store(false)
@@ -1288,11 +1562,17 @@ func (app *App) autoSaver() {
 func lowSpeedRatio(hist []float64, minSpeed int) int {
 	var low, valid int
 	for _, v := range hist {
-		if v < 0 { continue }
+		if v < 0 {
+			continue
+		}
 		valid++
-		if v < float64(minSpeed) { low++ }
+		if v < float64(minSpeed) {
+			low++
+		}
 	}
-	if valid == 0 { return 0 }
+	if valid == 0 {
+		return 0
+	}
 	return low * 100 / valid
 }
 
@@ -1304,9 +1584,13 @@ func (app *App) slowSwitchJudge() {
 		app.mu.Lock()
 		// 关闭 / 空闲 / 正在切换 / 预热未过 → 跳过
 		if app.config.MinSpeedMbps <= 0 || !app.isRunning.Load() || app.shouldSwitch.Load() || app.currentURL == "" || app.currentURLStart.IsZero() {
-			app.mu.Unlock(); continue
+			app.mu.Unlock()
+			continue
 		}
-		if time.Since(app.currentURLStart) < 60*time.Second { app.mu.Unlock(); continue }
+		if time.Since(app.currentURLStart) < 60*time.Second {
+			app.mu.Unlock()
+			continue
+		}
 		cur := app.currentURL
 		minSpeed := app.config.MinSpeedMbps
 		threshold := app.config.SlowSwitchThreshold
@@ -1317,28 +1601,42 @@ func (app *App) slowSwitchJudge() {
 
 		// 统计低速秒数占比（跳过空闲哨兵，见 lowSpeedRatio）
 		ratio := lowSpeedRatio(hist, minSpeed)
-		if ratio <= threshold { continue } // 不慢
+		if ratio <= threshold {
+			continue
+		} // 不慢
 
 		app.mu.Lock()
 		// 重获锁后复检：避免下载已停止/已换源/正在切换时重复计数
 		if !app.isRunning.Load() || app.currentURL != cur || app.shouldSwitch.Load() {
-			app.mu.Unlock(); continue
+			app.mu.Unlock()
+			continue
 		}
 		// 标记本次下载期间触发过慢判定
 		app.sessionSlowTriggered = true
 		curEntry := app.findURLEntry(cur)
-		if curEntry == nil { app.mu.Unlock(); continue }
+		if curEntry == nil {
+			app.mu.Unlock()
+			continue
+		}
 
 		// 达最大尝试次数：静默不切（达 max 不重复打日志）
-		if curEntry.Attempts >= maxAttempts { app.mu.Unlock(); continue }
+		if curEntry.Attempts >= maxAttempts {
+			app.mu.Unlock()
+			continue
+		}
 
 		// 检查慢切换候选池（排除当前源与 429 冷却中源后的 {normal,unknown}）
 		now := time.Now()
 		hasCandidate := false
 		for i := range app.config.URLs {
 			u := &app.config.URLs[i]
-			if u.URL == cur || app.isURLCooling(u.URL, now) { continue }
-			if u.Status == statusNormal || u.Status == statusUnknown { hasCandidate = true; break }
+			if u.URL == cur || app.isURLCooling(u.URL, now) {
+				continue
+			}
+			if u.Status == statusNormal || u.Status == statusUnknown {
+				hasCandidate = true
+				break
+			}
 		}
 
 		if hasCandidate {
@@ -1352,7 +1650,9 @@ func (app *App) slowSwitchJudge() {
 			app.mu.Unlock()
 		} else {
 			// 无候选：当前源标 slow（若还不是），不切，慢跑，日志去重
-			if curEntry.Status != statusSlow { curEntry.Status = statusSlow }
+			if curEntry.Status != statusSlow {
+				curEntry.Status = statusSlow
+			}
 			if !app.noCandidateNotified {
 				app.noCandidateNotified = true
 				app.addLog(fmt.Sprintf("%s 速率过低但无可用候选源，当前源继续慢跑（请检查链接质量或网络环境）", cur))
@@ -1384,12 +1684,17 @@ func (app *App) isStalledLocked() bool {
 
 // handleStatus 返回运行状态、速率、历史流量等实时信息
 func (app *App) handleStatus(w http.ResponseWriter, r *http.Request) {
-	app.mu.Lock(); defer app.mu.Unlock()
+	app.mu.Lock()
+	defer app.mu.Unlock()
 	var uptime int64
-	if app.isRunning.Load() { uptime = int64(time.Since(app.startedAt).Seconds()) }
+	if app.isRunning.Load() {
+		uptime = int64(time.Since(app.startedAt).Seconds())
+	}
 	hist := make([]float64, len(app.speedHistory))
 	for i, v := range app.speedHistory {
-		if v < 0 { v = 0 } // 空闲哨兵对前端图表按 0 展示
+		if v < 0 {
+			v = 0
+		} // 空闲哨兵对前端图表按 0 展示
 		hist[i] = v
 	}
 	w.Header().Set("Content-Type", "application/json")
@@ -1403,20 +1708,32 @@ func (app *App) handleStatus(w http.ResponseWriter, r *http.Request) {
 
 // handleToggle 切换服务启停状态
 func (app *App) handleToggle(w http.ResponseWriter, r *http.Request) {
-	if r.Method != "POST" { http.Error(w, "", 405); return }
-	app.mu.Lock(); defer app.mu.Unlock()
-	nowRunning := !app.isRunning.Load(); app.isRunning.Store(nowRunning)
+	if r.Method != "POST" {
+		http.Error(w, "", 405)
+		return
+	}
+	app.mu.Lock()
+	defer app.mu.Unlock()
+	nowRunning := !app.isRunning.Load()
+	app.isRunning.Store(nowRunning)
 	if nowRunning {
-		app.status = "running"; app.shouldStop.Store(false); app.startedAt = time.Now(); app.addLog("服务已启动")
+		app.status = "running"
+		app.shouldStop.Store(false)
+		app.startedAt = time.Now()
+		app.addLog("服务已启动")
 	} else {
-		app.status = "stopped"; app.shouldStop.Store(true); app.speedMbps = 0
-		app.currentURL = ""; app.shouldSwitch.Store(false)
+		app.status = "stopped"
+		app.shouldStop.Store(true)
+		app.speedMbps = 0
+		app.currentURL = ""
+		app.shouldSwitch.Store(false)
 		app.cancelDownloadLocked(errUserStop)
 		downloadTransport.CloseIdleConnections() // 立即释放空闲连接占用的 TLS 内存与 goroutine
 		app.addLog("服务已停止")
 	}
 	app.stats.Enabled = nowRunning
-	app.saveStats(); app.flushLogs()
+	app.saveStats()
+	app.flushLogs()
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(map[string]bool{"is_running": nowRunning})
 }
@@ -1424,8 +1741,11 @@ func (app *App) handleToggle(w http.ResponseWriter, r *http.Request) {
 // handleHistory 返回指定月份每日流量数据
 func (app *App) handleHistory(w http.ResponseWriter, r *http.Request) {
 	month, err := strconv.Atoi(r.URL.Query().Get("month"))
-	if err != nil || month < 1 || month > 12 { month = int(time.Now().Month()) }
-	app.mu.Lock(); defer app.mu.Unlock()
+	if err != nil || month < 1 || month > 12 {
+		month = int(time.Now().Month())
+	}
+	app.mu.Lock()
+	defer app.mu.Unlock()
 	year := time.Now().Year()
 	lastDay := time.Date(year, time.Month(month)+1, 0, 0, 0, 0, 0, time.Local).Day()
 	var totalBytes uint64
@@ -1433,8 +1753,13 @@ func (app *App) handleHistory(w http.ResponseWriter, r *http.Request) {
 	for d := 1; d <= lastDay; d++ {
 		dateStr := fmt.Sprintf("%04d-%02d-%02d", year, month, d)
 		var b uint64
-		if dateStr == app.stats.TodayDate { b = app.stats.TodayBytes } else { b = app.stats.Daily[dateStr] }
-		totalBytes += b; days = append(days, map[string]interface{}{"day": d, "bytes": b})
+		if dateStr == app.stats.TodayDate {
+			b = app.stats.TodayBytes
+		} else {
+			b = app.stats.Daily[dateStr]
+		}
+		totalBytes += b
+		days = append(days, map[string]interface{}{"day": d, "bytes": b})
 	}
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(map[string]interface{}{"month": month, "month_total_bytes": totalBytes, "days": days})
@@ -1442,7 +1767,8 @@ func (app *App) handleHistory(w http.ResponseWriter, r *http.Request) {
 
 // handleLogDates 返回所有可用日志日期列表
 func (app *App) handleLogDates(w http.ResponseWriter, r *http.Request) {
-	app.mu.Lock(); defer app.mu.Unlock()
+	app.mu.Lock()
+	defer app.mu.Unlock()
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(app.getLogDates())
 }
@@ -1454,10 +1780,17 @@ func (app *App) handleLogs(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Invalid date format", http.StatusBadRequest)
 		return
 	}
-	app.mu.Lock(); defer app.mu.Unlock()
+	app.mu.Lock()
+	defer app.mu.Unlock()
 	var entries []LogEntry
-	if date == "" || date == app.todayLogsDate { entries = app.todayLogs } else { entries = loadLogsFromFile(date) }
-	if entries == nil { entries = []LogEntry{} }
+	if date == "" || date == app.todayLogsDate {
+		entries = app.todayLogs
+	} else {
+		entries = loadLogsFromFile(date)
+	}
+	if entries == nil {
+		entries = []LogEntry{}
+	}
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(map[string]interface{}{"entries": entries})
 }
@@ -1471,7 +1804,7 @@ var testTransport = func() *http.Transport {
 }()
 
 // testClient 源探测专用客户端：包级复用避免每次请求新建
-var testClient = &http.Client{Timeout: 10 * time.Second, Transport: testTransport}
+var testClient = &http.Client{Timeout: 10 * time.Second, Transport: testTransport, CheckRedirect: checkRedirectSSRF}
 
 // handleTestURL 探测指定 URL 的可达性（GET + Range 只取 1 字节）。
 // 测试结果同步更新 URL 状态：通过则 failed/unknown→normal（slow 不变）；失败则 normal/unknown→failed（slow/failed 不变）。
@@ -1485,32 +1818,22 @@ func (app *App) handleTestURL(w http.ResponseWriter, r *http.Request) {
 		respondTest(false)
 		return
 	}
-	allowed, transient := isAllowedURL(rawURL)
+	allowed, transient := app.urlAllowed(rawURL)
 	if !allowed {
 		// DNS 瞬时失败不改持久化状态，避免一次网络抖动把源洗成 failed
-		if !transient { app.applyTestResult(rawURL, false) }
+		if !transient {
+			app.applyTestResult(rawURL, false)
+		}
 		respondTest(false)
 		return
 	}
-	req, err := http.NewRequest("GET", resolveURL(rawURL), nil)
-	if err != nil {
-		app.applyTestResult(rawURL, false)
-		respondTest(false)
+	if plugin := app.pluginNameFor(rawURL); plugin != "" {
+		ok := app.testPluginURL(rawURL, plugin)
+		app.applyTestResult(rawURL, ok)
+		respondTest(ok)
 		return
 	}
-	req.Header.Set("Range", "bytes=0-0")
-	req.Header.Set("User-Agent", userAgents[rand.Intn(len(userAgents))])
-	resp, err := testClient.Do(req)
-	if err != nil {
-		app.applyTestResult(rawURL, false)
-		respondTest(false)
-		return
-	}
-	// 至多读取 1 字节即关闭，避免忽略 Range 的大文件接口（如 /shmfile/100）被整包读完导致超时误判失败
-	var probeBuf [1]byte
-	_, _ = resp.Body.Read(probeBuf[:])
-	resp.Body.Close()
-	ok := resp.StatusCode >= 200 && resp.StatusCode < 400
+	ok := app.probePreparedURL(downloadSpec{URL: rawURL, ExpandPlaceholders: true})
 	app.applyTestResult(rawURL, ok)
 	respondTest(ok)
 }
@@ -1520,12 +1843,18 @@ func (app *App) applyTestResult(rawURL string, ok bool) {
 	app.mu.Lock()
 	defer app.mu.Unlock()
 	e := app.findURLEntry(rawURL)
-	if e == nil { return }
+	if e == nil {
+		return
+	}
 	if ok {
-		if e.Status == statusFailed || e.Status == statusUnknown { e.Status = statusNormal }
+		if e.Status == statusFailed || e.Status == statusUnknown {
+			e.Status = statusNormal
+		}
 		// slow 不被批量测试洗白
 	} else {
-		if e.Status == statusNormal || e.Status == statusUnknown { e.Status = statusFailed }
+		if e.Status == statusNormal || e.Status == statusUnknown {
+			e.Status = statusFailed
+		}
 		// slow/failed 不变
 	}
 	app.saveConfig()
@@ -1533,13 +1862,18 @@ func (app *App) applyTestResult(rawURL string, ok bool) {
 
 // handleRestoreURL 手动将指定 URL 恢复为正常（slow/failed→normal，attempts 清零）
 func (app *App) handleRestoreURL(w http.ResponseWriter, r *http.Request) {
-	if r.Method != "POST" { http.Error(w, "", 405); return }
+	if r.Method != "POST" {
+		http.Error(w, "", 405)
+		return
+	}
 	rawURL := r.URL.Query().Get("url")
-	app.mu.Lock(); defer app.mu.Unlock()
+	app.mu.Lock()
+	defer app.mu.Unlock()
 	e := app.findURLEntry(rawURL)
 	if e == nil {
 		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(map[string]bool{"ok": false}); return
+		json.NewEncoder(w).Encode(map[string]bool{"ok": false})
+		return
 	}
 	e.Status = statusNormal
 	e.Attempts = 0
@@ -1571,7 +1905,9 @@ func (app *App) handleConfig(w http.ResponseWriter, r *http.Request) {
 		// URL 的 status/attempts 为服务端权威：保留当前服务端状态，仅新增 URL 标 unknown。
 		// 避免前端陈旧快照覆盖运行时慢速/失败检测。
 		oldEntries := make(map[string]URLEntry, len(app.config.URLs))
-		for _, e := range app.config.URLs { oldEntries[e.URL] = e }
+		for _, e := range app.config.URLs {
+			oldEntries[e.URL] = e
+		}
 		for i := range cfg.URLs {
 			if old, ok := oldEntries[cfg.URLs[i].URL]; ok {
 				cfg.URLs[i].Status = old.Status
@@ -1581,9 +1917,13 @@ func (app *App) handleConfig(w http.ResponseWriter, r *http.Request) {
 				cfg.URLs[i].Attempts = 0
 			}
 		}
-		app.config = cfg; app.fixConfig(); app.saveConfig()
+		app.config = cfg
+		app.fixConfig()
+		app.saveConfig()
 		sleepInfo := fmt.Sprintf("休息 %d~%d 分钟", app.config.SleepMinMinutes, app.config.SleepMaxMinutes)
-		if app.config.SleepDisabled { sleepInfo = "休息已禁用" }
+		if app.config.SleepDisabled {
+			sleepInfo = "休息已禁用"
+		}
 		slowInfo := "慢速切换关闭"
 		if app.config.MinSpeedMbps > 0 {
 			slowInfo = fmt.Sprintf("慢速切换 %dMbps/占比 %d%%/最大 %d 次",
@@ -1601,7 +1941,8 @@ func (app *App) handleConfig(w http.ResponseWriter, r *http.Request) {
 		json.NewEncoder(w).Encode(map[string]bool{"ok": true})
 		return
 	}
-	app.mu.Lock(); defer app.mu.Unlock()
+	app.mu.Lock()
+	defer app.mu.Unlock()
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(app.config)
 }
@@ -1678,9 +2019,13 @@ func isAllowedURL(rawURL string) (ok, transient bool) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	ips, err := net.DefaultResolver.LookupIP(ctx, "ip", hostname)
-	if err != nil { return false, true }
+	if err != nil {
+		return false, true
+	}
 	for _, ip := range ips {
-		if isPrivateIP(ip) { return false, false }
+		if isPrivateIP(ip) {
+			return false, false
+		}
 	}
 	return true, false
 }
@@ -1690,18 +2035,26 @@ func isAllowedURL(rawURL string) (ok, transient bool) {
 // formatBytes 字节量格式化为人类可读单位（B/MB/GB/TB）
 func formatBytes(b uint64) string {
 	switch {
-	case b >= 1_000_000_000_000: return fmt.Sprintf("%.2f TB", float64(b)/1e12)
-	case b >= 1_000_000_000:     return fmt.Sprintf("%.2f GB", float64(b)/1e9)
-	case b >= 1_000_000:         return fmt.Sprintf("%.2f MB", float64(b)/1e6)
-	default:                     return fmt.Sprintf("%d B", b)
+	case b >= 1_000_000_000_000:
+		return fmt.Sprintf("%.2f TB", float64(b)/1e12)
+	case b >= 1_000_000_000:
+		return fmt.Sprintf("%.2f GB", float64(b)/1e9)
+	case b >= 1_000_000:
+		return fmt.Sprintf("%.2f MB", float64(b)/1e6)
+	default:
+		return fmt.Sprintf("%d B", b)
 	}
 }
 
 // formatDurationBrief 时长格式化为简短中文描述（秒 / 分钟 / 分秒）
 func formatDurationBrief(d time.Duration) string {
 	sec := int(d.Round(time.Second).Seconds())
-	if sec < 60 { return fmt.Sprintf("%d 秒", sec) }
-	if sec%60 == 0 { return fmt.Sprintf("%d 分钟", sec/60) }
+	if sec < 60 {
+		return fmt.Sprintf("%d 秒", sec)
+	}
+	if sec%60 == 0 {
+		return fmt.Sprintf("%d 分钟", sec/60)
+	}
 	return fmt.Sprintf("%d 分 %d 秒", sec/60, sec%60)
 }
 
@@ -1713,6 +2066,9 @@ func main() {
 
 	os.MkdirAll(dataDir, 0755)
 	os.MkdirAll(logsDir, 0755)
+	os.MkdirAll(filepath.Join(dataDir, "plugins"), 0755)
+	os.MkdirAll(filepath.Join(dataDir, "plugin-config"), 0755)
+	seedBundledPlugins()
 
 	app := &App{
 		status:        "stopped",
@@ -1727,6 +2083,22 @@ func main() {
 	app.migrateLegacyTodayLog()
 	if entries := loadLogsFromFile(app.todayLogsDate); entries != nil {
 		app.todayLogs = entries
+	}
+
+	app.pluginLogCh = make(chan string, 64)
+	go app.pluginLogPump()
+	app.plugins = pluginhost.New(pluginhost.Options{
+		Dir:       filepath.Join(dataDir, "plugins"),
+		ConfigDir: filepath.Join(dataDir, "plugin-config"),
+		Log: func(msg string) {
+			select {
+			case app.pluginLogCh <- msg:
+			default:
+			}
+		},
+	})
+	if err := app.plugins.Start(); err != nil {
+		log.Printf("插件管理器启动失败: %v", err)
 	}
 
 	if app.stats.TodayQuotaGB <= 0 {
@@ -1750,7 +2122,10 @@ func main() {
 	go app.slowSwitchJudge()
 
 	http.HandleFunc("/", app.blockPublicMiddleware(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/" { http.NotFound(w, r); return }
+		if r.URL.Path != "/" {
+			http.NotFound(w, r)
+			return
+		}
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		w.Write(indexHTML)
 	}))
@@ -1762,6 +2137,9 @@ func main() {
 	http.HandleFunc("/api/config", app.blockPublicMiddleware(app.handleConfig))
 	http.HandleFunc("/api/test_url", app.blockPublicMiddleware(app.handleTestURL))
 	http.HandleFunc("/api/restore_url", app.blockPublicMiddleware(app.handleRestoreURL))
+	http.HandleFunc("/api/plugins", app.blockPublicMiddleware(app.handlePlugins))
+	http.HandleFunc("/api/plugins/reload", app.blockPublicMiddleware(app.handlePluginsReload))
+	http.HandleFunc("/api/plugins/config", app.blockPublicMiddleware(app.handlePluginConfig))
 
 	http.HandleFunc("/vendor/chart.umd.js", app.blockPublicMiddleware(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
@@ -1772,13 +2150,21 @@ func main() {
 	http.HandleFunc("/icons/", app.blockPublicMiddleware(func(w http.ResponseWriter, r *http.Request) {
 		name := strings.TrimPrefix(r.URL.Path, "/icons/")
 		if name == "" || strings.Contains(name, "..") || strings.Contains(name, "/") {
-			http.NotFound(w, r); return
+			http.NotFound(w, r)
+			return
 		}
 		data, err := iconsFS.ReadFile("icons/" + name)
-		if err != nil { http.NotFound(w, r); return }
+		if err != nil {
+			http.NotFound(w, r)
+			return
+		}
 		ct := "image/svg+xml"
-		if strings.HasSuffix(name, ".png") { ct = "image/png" }
-		if strings.HasSuffix(name, ".jpg") || strings.HasSuffix(name, ".jpeg") { ct = "image/jpeg" }
+		if strings.HasSuffix(name, ".png") {
+			ct = "image/png"
+		}
+		if strings.HasSuffix(name, ".jpg") || strings.HasSuffix(name, ".jpeg") {
+			ct = "image/jpeg"
+		}
 		w.Header().Set("Content-Type", ct)
 		w.Header().Set("Cache-Control", "public, max-age=3600")
 		w.Write(data)
@@ -1796,11 +2182,16 @@ func main() {
 		app.saveStats()
 		app.closeLogFile()
 		app.mu.Unlock()
+		if app.plugins != nil {
+			app.plugins.Stop()
+		}
 		os.Exit(0)
 	}()
 
 	port := "8080"
-	if len(os.Args) > 1 { port = os.Args[1] }
+	if len(os.Args) > 1 {
+		port = os.Args[1]
+	}
 	fmt.Printf("DownOnly 已启动 → http://0.0.0.0:%s\n", port)
 	srv := &http.Server{
 		Addr:         "0.0.0.0:" + port,
@@ -1809,4 +2200,13 @@ func main() {
 		IdleTimeout:  120 * time.Second,
 	}
 	log.Fatal(srv.ListenAndServe())
+}
+
+func seedBundledPlugins() {
+	dst := filepath.Join(dataDir, "plugins")
+	for _, src := range []string{"/app/bundled-plugins", "bundled-plugins"} {
+		if err := pluginhost.SeedPlugins(src, dst); err != nil {
+			log.Printf("同步内置插件失败: %v", err)
+		}
+	}
 }

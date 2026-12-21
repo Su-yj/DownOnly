@@ -1,18 +1,36 @@
-# 编译出来的二进制文件
+# 编译产物
 downonly
 downonly.exe
+*.exe
+*.test
+*.out
+__debug_bin
+__debug_bin.exe
 
-# 运行时生成的数据
+# 插件本地编译结果（源码在 plugins/，运行文件在 data/plugins/）
+bundled-plugins/
+
+# 运行时数据：配置、统计、日志、插件二进制和密钥
 data/
 
-# Go 编译缓存和临时文件
+# 本地发布打包产物
+downonly_linux_*
+modelscope_linux_*
+*.tar.gz
+*.deb
+checksums_*.txt
+
+# Go 工作区与构建目录
 go.work
+go.work.sum
 bin/
 obj/
+coverage.html
+coverage.txt
 
-# 操作系统临时文件
+# 编辑器与系统文件
+.idea/
 .DS_Store
 Thumbs.db
-
-# Obsidian �༭������
+Desktop.ini
 .obsidian/

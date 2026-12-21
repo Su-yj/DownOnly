@@ -45,6 +45,15 @@ jobs:
           # MIPS64
           GOOS=linux GOARCH=mips64 GOMIPS=softfloat go build -ldflags="-s -w" -o "downonly_linux_mips64_${VERSION}" .
           GOOS=linux GOARCH=mips64le GOMIPS=softfloat go build -ldflags="-s -w" -o "downonly_linux_mips64le_${VERSION}" .
+          # ModelScope 插件与主程序同架构一并发布
+          GOOS=linux GOARCH=amd64 go build -ldflags="-s -w" -o "modelscope_linux_amd64" ./plugins/modelscope
+          GOOS=linux GOARCH=arm64 go build -ldflags="-s -w" -o "modelscope_linux_arm64" ./plugins/modelscope
+          GOOS=linux GOARCH=arm GOARM=7 go build -ldflags="-s -w" -o "modelscope_linux_armv7" ./plugins/modelscope
+          GOOS=linux GOARCH=arm GOARM=6 go build -ldflags="-s -w" -o "modelscope_linux_armv6" ./plugins/modelscope
+          GOOS=linux GOARCH=mips GOMIPS=softfloat go build -ldflags="-s -w" -o "modelscope_linux_mips" ./plugins/modelscope
+          GOOS=linux GOARCH=mipsle GOMIPS=softfloat go build -ldflags="-s -w" -o "modelscope_linux_mipsle" ./plugins/modelscope
+          GOOS=linux GOARCH=mips64 GOMIPS=softfloat go build -ldflags="-s -w" -o "modelscope_linux_mips64" ./plugins/modelscope
+          GOOS=linux GOARCH=mips64le GOMIPS=softfloat go build -ldflags="-s -w" -o "modelscope_linux_mips64le" ./plugins/modelscope
 
       # 2. 打包为 tar.gz（每个二进制单独归档）
       - name: Archive binaries to tar.gz
@@ -53,7 +62,13 @@ jobs:
           for bin in downonly_linux_*_${VERSION}; do
             # 去掉末尾的 _v1.x.x 版本号得到包名
             base="${bin%_${VERSION}}"
-            tar -czf "${base}_${VERSION}.tar.gz" -C . "${bin}"
+            arch="${base#downonly_linux_}"
+            plugin="modelscope_linux_${arch}"
+            if [ -f "${plugin}" ]; then
+              tar -czf "${base}_${VERSION}.tar.gz" -C . "${bin}" "${plugin}"
+            else
+              tar -czf "${base}_${VERSION}.tar.gz" -C . "${bin}"
+            fi
             rm -f "${bin}"
           done
 
@@ -75,11 +90,18 @@ jobs:
             chmod +x "${binary}"
 
             mkdir -p "${pkg_dir}/usr/local/bin"
+            mkdir -p "${pkg_dir}/var/lib/downonly/data/plugins"
             mkdir -p "${pkg_dir}/etc/systemd/system"
             mkdir -p "${pkg_dir}/DEBIAN"
 
             cp "${binary}" "${pkg_dir}/usr/local/bin/downonly"
             chmod 755 "${pkg_dir}/usr/local/bin/downonly"
+            arch="${base#downonly_linux_}"
+            plugin="modelscope_linux_${arch}"
+            if [ -f "${plugin}" ]; then
+              cp "${plugin}" "${pkg_dir}/var/lib/downonly/data/plugins/modelscope"
+              chmod 755 "${pkg_dir}/var/lib/downonly/data/plugins/modelscope"
+            fi
 
             # systemd service
             cat > "${pkg_dir}/etc/systemd/system/downonly.service" <<'EOF'
@@ -151,6 +173,7 @@ jobs:
           build_deb mipsel   "downonly_linux_mipsle_${VERSION}"
           build_deb mips64   "downonly_linux_mips64_${VERSION}"
           build_deb mips64el "downonly_linux_mips64le_${VERSION}"
+          rm -f modelscope_linux_*
 
       # 4. 生成 SHA256 校验文件
       - name: Generate SHA256 checksums

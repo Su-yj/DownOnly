@@ -40,6 +40,7 @@
 - **伪装技术**：内置 4 种主流浏览器 User-Agent 自动轮换 + 多源随机切换，模拟正常用户行为
 - **休息间隔**：自定义两次下载任务之间的随机等待时长的范围，也可禁用休息实现连续下载
 - **多源容错**：多个下载地址自动随机顺序尝试，单地址失败自动重试，全部失败后进入休息
+- **热插拔插件**：将资源适配插件可执行文件放入 `data/plugins/` 即可加载，删除即可卸载；插件可把页面链接展开为多文件下载，并在每次请求前生成签名或认证头
 - **慢速切换**：实时监测下载源速率，连续 60 秒采样内实际速率低于最低值的秒数占比超阈值时自动切换下一个源；单源切换累计达最大次数后停止切换并提示用户检查网络环境；最低速率设为 0 则关闭该机制
 - **源状态标签**：每个下载源维护四态标签（正常 / 异常 / 失败 / 未知），标签随运行时与测试结果自动流转；异常源永久绕过不再主动选中，仅可被失败覆盖或手动恢复正常
 - **状态恢复**：程序重启后自动恢复上次运行状态，无需手动重新启动
@@ -128,11 +129,12 @@ cd DownOnly
 # 整理依赖
 go mod tidy
 
-# 编译（不要只指定 main.go，需要包含同目录下所有源文件）
+# 编译主程序和 plugins/ 下的插件（含 ModelScope）
+# Linux/macOS: ./build.sh    Windows: .\build.ps1
+mkdir -p data/plugins
 go build -ldflags="-s -w" -o downonly
-
-# 创建数据目录
-mkdir -p data
+go build -ldflags="-s -w" -o data/plugins/modelscope ./plugins/modelscope
+# Windows 插件文件名需带 .exe：go build -o data/plugins/modelscope.exe ./plugins/modelscope
 ```
 
 #### 3. 配置系统服务
@@ -182,7 +184,7 @@ https://hub.docker.com/r/echoping/downonly
 
 > **时区说明**：镜像已内置 `Asia/Shanghai`（中国标准时间）时区，**中国用户无需额外配置**。其他时区用户请添加 `-v /etc/localtime:/etc/localtime:ro` 参数以同步宿主机时区。
 
-**Dockerfile 构建说明**：项目采用多阶段构建，`index.html` 和 `icons/` 目录在编译时通过 Go 的 `embed` 机制嵌入二进制文件，运行时无需额外挂载。仅需挂载 `data/` 目录持久化数据。
+**Dockerfile 构建说明**：项目采用多阶段构建，`index.html` 和 `icons/` 目录在编译时通过 Go 的 `embed` 机制嵌入二进制文件，运行时无需额外挂载。仅需挂载 `data/` 目录持久化数据。镜像内置插件位于 `/app/bundled-plugins`；容器启动时若挂载目录里还没有同名插件，会自动同步到 `/app/data/plugins`。
 
 #### Docker Run 运行：
 
@@ -235,6 +237,11 @@ DownOnly/
 ├── downonly                # 主程序二进制文件
 ├── main.go                 # 后端源代码
 ├── main_test.go            # 单元测试
+├── pluginapi/              # 插件协议与 Go SDK
+├── pluginhost/             # 插件进程管理（热加载/卸载）
+├── plugins/                # 插件源码目录（构建时自动编译）
+│   └── modelscope/         # ModelScope 模型/数据集下载插件
+├── docs/plugins.md         # 插件开发文档
 ├── priority_linux.go       # Linux 低优先级设置
 ├── priority_other.go       # 非 Linux 平台
 ├── index.html              # 前端 WebUI
@@ -243,6 +250,8 @@ DownOnly/
 └── data/                   # 数据目录
     ├── config.json         # 用户配置
     ├── stats.json          # 流量统计数据
+    ├── plugins/            # 运行时插件可执行文件（热插拔）
+    ├── plugin-config/      # 插件配置（如 token）
     └── logs/               # 按天归档的日志目录
         ├── log-2025-05-01.jsonl   # JSONL 追加格式
         └── log-2025-05-02.jsonl   # （旧版 .json 仍可读取，启动时自动迁移当日文件）
@@ -262,6 +271,13 @@ http://updates-http.cdn-apple.com/...
 https://releases.ubuntu.com/...
 https://speed.cloudflare.com/__down?bytes=1000000000
 ```
+
+已加载 ModelScope 插件时，可直接填写模型或数据集页面链接，例如：
+```
+https://modelscope.cn/models/deepseek-ai/DeepSeek-V4.1-Flash-1214
+https://modelscope.cn/datasets/DAGroup-PKU/HumanNet
+```
+主程序会列出仓库内文件，并在每次请求前重新准备下载地址（含 CDN 签名跳转）。私有仓库请在插件面板填写 token。插件开发见 [docs/plugins.md](docs/plugins.md)。
 
 支持动态地址占位符（仅在 `path` / `query` 中展开，每次请求与探测自动重新生成，原始模板保留用于状态跟踪、冷却与日志聚合）：
 - `{timestamp}`：当前毫秒级 Unix 时间戳
@@ -345,6 +361,10 @@ https://speed.cloudflare.com/__down?bytes=1000000000
 | POST | `/api/config` | 更新配置（JSON Body，URL 的 status/attempts 为服务端权威，前端传入将被忽略） |
 | GET | `/api/test_url?url=...` | 测试下载地址可达性，结果同步更新源状态 |
 | POST | `/api/restore_url?url=...` | 手动恢复指定源为正常（异常/失败 → 正常，计数清零） |
+| GET | `/api/plugins` | 列出已加载插件 |
+| POST | `/api/plugins/reload` | 立即重扫 `data/plugins/` |
+| GET | `/api/plugins/config?name=...` | 读取插件配置（密钥字段脱敏） |
+| POST | `/api/plugins/config?name=...` | 更新插件配置 |
 
 ---
 

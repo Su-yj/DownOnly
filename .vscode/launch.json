@@ -1,0 +1,43 @@
+{
+  "version": "0.2.0",
+  "configurations": [
+    {
+      "name": "启动 DownOnly",
+      "type": "go",
+      "request": "launch",
+      "mode": "auto",
+      "program": "${workspaceFolder}",
+      "cwd": "${workspaceFolder}",
+      "args": [
+        "8080"
+      ],
+      "console": "integratedTerminal",
+      "dlvFlags": [
+        "--check-go-version=false"
+      ]
+    },
+    {
+      "name": "启动 DownOnly（自定义端口）",
+      "type": "go",
+      "request": "launch",
+      "mode": "auto",
+      "program": "${workspaceFolder}",
+      "cwd": "${workspaceFolder}",
+      "args": [
+        "${input:downonlyPort}"
+      ],
+      "console": "integratedTerminal",
+      "dlvFlags": [
+        "--check-go-version=false"
+      ]
+    }
+  ],
+  "inputs": [
+    {
+      "id": "downonlyPort",
+      "type": "promptString",
+      "description": "DownOnly 监听端口",
+      "default": "8080"
+    }
+  ]
+}

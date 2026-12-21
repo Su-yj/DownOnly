@@ -1,0 +1,8 @@
+.git
+.github
+data
+downonly
+downonly.exe
+*.exe
+__debug_bin
+__debug_bin.exe

@@ -8,7 +8,9 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"runtime"
@@ -16,6 +18,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"downonly/pluginhost"
 )
 
 // chdirTemp 切换到临时目录并返回还原函数（测试串行执行，无并行冲突）
@@ -91,7 +95,7 @@ func TestConfigUnmarshalBlockPublicAccessCompat(t *testing.T) {
 		{`{"block_public_access": true}`, false},  // 旧字段 true → 禁止公网
 		{`{"allow_public_access": true}`, true},   // 新字段
 		{`{"allow_public_access": false}`, false}, // 新字段
-		{`{}`, false},                              // 缺省禁止
+		{`{}`, false}, // 缺省禁止
 	}
 	for i, tc := range cases {
 		var c Config
@@ -331,15 +335,24 @@ func TestStatusMergeOnConfigPOST(t *testing.T) {
 	app.config = incoming
 	app.mu.Unlock()
 
-	want := map[string]struct{ status string; attempts int }{
+	want := map[string]struct {
+		status   string
+		attempts int
+	}{
 		"http://A": {statusSlow, 2},   // ★ 保留服务端 slow，不被陈旧 normal 覆盖
 		"http://B": {statusFailed, 0}, // ★ 保留服务端 failed
 		"http://C": {statusNormal, 0},
 		"http://D": {statusUnknown, 0}, // 新增标 unknown
 	}
-	got := make(map[string]struct{ status string; attempts int })
+	got := make(map[string]struct {
+		status   string
+		attempts int
+	})
 	for _, e := range app.config.URLs {
-		got[e.URL] = struct{ status string; attempts int }{e.Status, e.Attempts}
+		got[e.URL] = struct {
+			status   string
+			attempts int
+		}{e.Status, e.Attempts}
 	}
 	for url, w := range want {
 		g, ok := got[url]
@@ -400,16 +413,16 @@ func TestValidateConfigSleepZero(t *testing.T) {
 // TestIsAllowedURLEdges 覆盖 SSRF 校验边界：未指定地址/环回/链路本地/协议白名单/公网 IP
 func TestIsAllowedURLEdges(t *testing.T) {
 	denied := []string{
-		"http://0.0.0.0/x",           // Linux 上等价连接本机，曾漏判
+		"http://0.0.0.0/x", // Linux 上等价连接本机，曾漏判
 		"http://127.0.0.1/x",
 		"http://localhost/x",
 		"http://[::1]/x",
-		"http://169.254.169.254/x",   // 云元数据
+		"http://169.254.169.254/x", // 云元数据
 		"http://192.168.1.1/x",
 		"http://10.0.0.1/x",
 		"http://172.16.0.1/x",
 		"http://[fe80::1]/x",
-		"ftp://8.8.8.8/x",            // 非 HTTP(S)
+		"ftp://8.8.8.8/x", // 非 HTTP(S)
 		"file:///etc/passwd",
 		"/relative/path",
 	}
@@ -699,17 +712,27 @@ func TestProgressAggregation(t *testing.T) {
 // （修复前休眠/空闲秒被计为低速，导致好源被误标 slow）
 func TestLowSpeedRatioIgnoresIdle(t *testing.T) {
 	hist := make([]float64, 60)
-	for i := 0; i < 30; i++ { hist[i] = -1 } // 30 秒空闲
-	for i := 30; i < 60; i++ { hist[i] = 0.5 } // 30 秒低速
+	for i := 0; i < 30; i++ {
+		hist[i] = -1
+	} // 30 秒空闲
+	for i := 30; i < 60; i++ {
+		hist[i] = 0.5
+	} // 30 秒低速
 	if got := lowSpeedRatio(hist, 1); got != 100 {
 		t.Errorf("idle+low → got %d%%, want 100%%（空闲不应稀释占比）", got)
 	}
-	for i := range hist { hist[i] = -1 } // 全空闲
+	for i := range hist {
+		hist[i] = -1
+	} // 全空闲
 	if got := lowSpeedRatio(hist, 1); got != 0 {
 		t.Errorf("all idle → got %d%%, want 0%%（不触发切换）", got)
 	}
-	for i := 0; i < 30; i++ { hist[i] = 5 } // 30 高速
-	for i := 30; i < 60; i++ { hist[i] = 0.5 } // 30 低速（无空闲）
+	for i := 0; i < 30; i++ {
+		hist[i] = 5
+	} // 30 高速
+	for i := 30; i < 60; i++ {
+		hist[i] = 0.5
+	} // 30 低速（无空闲）
 	if got := lowSpeedRatio(hist, 1); got != 50 {
 		t.Errorf("mixed → got %d%%, want 50%%", got)
 	}
@@ -883,7 +906,9 @@ func TestDoDownloadReadStallTimeout(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 		w.Write([]byte("hello"))
-		if f, ok := w.(http.Flusher); ok { f.Flush() }
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+		}
 		select {
 		case <-r.Context().Done():
 		case <-release:
@@ -922,7 +947,9 @@ func TestDoDownloadCancelOnToggleStop(t *testing.T) {
 	release := make(chan struct{})
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
-		if f, ok := w.(http.Flusher); ok { f.Flush() }
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+		}
 		close(entered)
 		select {
 		case <-r.Context().Done():
@@ -975,7 +1002,9 @@ func TestDoDownloadCancelOnSlowSwitch(t *testing.T) {
 	release := make(chan struct{})
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
-		if f, ok := w.(http.Flusher); ok { f.Flush() }
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+		}
 		close(entered)
 		select {
 		case <-r.Context().Done():
@@ -1020,7 +1049,9 @@ func TestDoDownloadStopThenRestartKeepsCause(t *testing.T) {
 	release := make(chan struct{})
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
-		if f, ok := w.(http.Flusher); ok { f.Flush() }
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+		}
 		close(entered)
 		select {
 		case <-r.Context().Done():
@@ -1352,5 +1383,92 @@ func TestCompatTLSConfig(t *testing.T) {
 		if !got[id] {
 			t.Errorf("missing cipher suite %#x", id)
 		}
+	}
+}
+
+func TestCheckRedirectSSRF(t *testing.T) {
+	publicOrigin, _ := url.Parse("https://example.com/file")
+	privateTarget, _ := url.Parse("http://127.0.0.1/secret")
+	req := &http.Request{URL: privateTarget}
+	via := []*http.Request{{URL: publicOrigin}}
+	if err := checkRedirectSSRF(req, via); err == nil {
+		t.Fatal("public origin redirect to loopback should be blocked")
+	}
+
+	localOrigin, _ := url.Parse("http://127.0.0.1/src")
+	if err := checkRedirectSSRF(req, []*http.Request{{URL: localOrigin}}); err != nil {
+		t.Fatalf("local test origin should allow loopback redirect: %v", err)
+	}
+}
+
+func TestHandlePluginsEmpty(t *testing.T) {
+	app := &App{}
+	w := httptest.NewRecorder()
+	app.handlePlugins(w, httptest.NewRequest(http.MethodGet, "/api/plugins", nil))
+	if w.Code != 200 {
+		t.Fatalf("status %d", w.Code)
+	}
+	var resp struct {
+		Plugins []any `json:"plugins"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestPluginMultiFileDownload(t *testing.T) {
+	var hits []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits = append(hits, r.URL.Path)
+		if r.Header.Get("X-Token") != "tok" {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		w.Write([]byte("data-" + r.URL.Path))
+	}))
+	defer srv.Close()
+
+	pluginDir := t.TempDir()
+	cfgDir := t.TempDir()
+	binName := "testplugin"
+	if runtime.GOOS == "windows" {
+		binName += ".exe"
+	}
+	built := filepath.Join(t.TempDir(), binName)
+	cmd := exec.Command("go", "build", "-o", built, "./pluginhost/testdata/testplugin")
+	if b, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("build plugin: %v\n%s", err, b)
+	}
+	data, err := os.ReadFile(built)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(pluginDir, binName), data, 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Setenv("DOWNONLY_TEST_DOWNLOAD_BASE", srv.URL)
+	mgr := pluginhost.New(pluginhost.Options{Dir: pluginDir, ConfigDir: cfgDir, ScanInterval: time.Hour})
+	if err := mgr.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer mgr.Stop()
+	if err := mgr.SaveConfig("testplugin", map[string]any{"token": "tok"}); err != nil {
+		t.Fatal(err)
+	}
+
+	app := &App{plugins: mgr, allowPrivateURL: true}
+	app.isRunning.Store(true)
+	app.currentSpeedLimit.Store(100)
+
+	n, err := app.downloadPluginSource("https://plugin.test/repo", "testplugin")
+	if err != nil {
+		t.Fatalf("downloadPluginSource: %v", err)
+	}
+	if n == 0 {
+		t.Fatal("expected downloaded bytes")
+	}
+	if len(hits) < 2 {
+		t.Fatalf("expected both files downloaded, hits=%v", hits)
 	}
 }
